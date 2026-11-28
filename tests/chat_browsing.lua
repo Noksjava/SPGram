@@ -215,6 +215,7 @@ deep.key("r2")
 deep.answer(1500, 0, 1451, 1500)
 deep.draw()
 deep.focus(1500)
+assert(deep.screen.read_jump_landing.id == 1500 * id_step)
 assert(#deep.tg:get_messages(deep.chat_id) == 50 and deep.tg.history_state[deep.chat_id].has_newer)
 assert(not deep.seen[1501 * id_step])
 deep.key("down")
@@ -690,3 +691,36 @@ do
     assert(#tg.notifications == 1 and tg.notifications[1].count == 2 and tg.notifications[1].motion_started == now)
 end
 print("Held focus, outgoing motion, manual retry and coalesced notifications passed.")
+
+do
+    local preferences = require("src.shared.system.media_settings")
+    local view = fixture("Reply drafts", "chatTypePrivate", 4, 0, nil, nil, 4)
+    local screen, tg, id = view.screen, view.tg, view.chat_id
+    view.answer(4, -15, 1, 4)
+    assert(screen:chat_list_width(640) == 70)
+    preferences.set("compact_chat_rail", false)
+    assert(screen:chat_list_width(640) == 192)
+    preferences.set("compact_chat_rail", true)
+
+    screen.model.input = "Reply draft"
+    screen.keyboard.edit_text, screen.keyboard.edit_offset = "Reply draft", 5
+    local message = view.history[3]
+    screen:activate_context_item({message = message}, {action = "reply_message"})
+    assert(screen.composer_reply == message and screen.keyboard:caret(screen.model.input) == 5)
+    screen:open_stickers()
+    assert(not screen.keyboard.visible)
+    screen:picker_keypressed(tg.sticker_set_viewer, "escape")
+    assert(screen.keyboard.visible and screen.keyboard:caret(screen.model.input) == 5)
+    screen:save_chat_draft(id)
+    tg:close_chat()
+    screen:select_chat(id)
+    assert(screen.model.input == "Reply draft" and screen.keyboard:caret(screen.model.input) == 5)
+    assert(screen.composer_reply == message and screen:composer_height() > 72)
+    local send = tg.send
+    tg.send = function(self, object, extra) return send(self, object, extra or "queued") end
+    screen:send()
+    local request = view.requests[#view.requests].object
+    assert(request["@type"] == "sendMessage" and request.reply_to.message_id == message.id)
+    assert(screen.model.input == "" and not screen.composer_reply and screen:composer_height() == 72)
+end
+print("Compact rail setting, reply routing and draft caret restoration passed.")

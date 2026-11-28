@@ -29,7 +29,7 @@ local function draw_muted_icon(x, y, color)
     love.graphics.setLineWidth(1)
 end
 
-function chat_item.draw(self, chat, x, y, w, h, fonts, colors, is_selected, is_current)
+function chat_item.draw(self, chat, x, y, w, h, fonts, colors, is_selected, is_current, compact)
     local bg = colors.panel
     if is_current or is_selected then
         bg = colors.panel_alt
@@ -49,7 +49,7 @@ function chat_item.draw(self, chat, x, y, w, h, fonts, colors, is_selected, is_c
     local title = chat.title or ""
     local replies = is_replies_chat(self.tg, chat)
     local avatar_image = not replies and self.tg:chat_photo_image(chat.id)
-    local avatar_x, avatar_y, avatar_size = x + 14, y + 14, 34
+    local avatar_x, avatar_y, avatar_size = x + (compact and math.floor((w - 34) / 2) or 14), y + 14, 34
     ui.retro_panel(avatar_x - 2, avatar_y - 2, avatar_size + 4, avatar_size + 4,
         colors.accent_dark, colors.accent_dark)
 
@@ -71,6 +71,19 @@ function chat_item.draw(self, chat, x, y, w, h, fonts, colors, is_selected, is_c
     else
         local initial = ui.first_char(title)
         ui.printf(initial, avatar_x, avatar_y + 8, avatar_size, "center", fonts.subtitle, colors.accent)
+    end
+
+    if compact then
+        local unread = tonumber(chat.unread_count) or 0
+        if unread > 0 then
+            local count = unread > 99 and "99+" or tostring(unread)
+            local badge_w = fonts.tiny:getWidth(count) + 10
+            local badge_x = x + math.floor((w - badge_w) / 2)
+            local ink = self.tg:is_chat_muted(chat) and ui.notification_gray or colors.accent
+            ui.rect(badge_x, y + 52, badge_w, fonts.tiny:getHeight() + 4, ink, 3)
+            ui.printf(count, badge_x, y + 54, badge_w, "center", fonts.tiny, ui.contrasting_text(ink))
+        end
+        return
     end
 
     local text_x = x + avatar_size + 26

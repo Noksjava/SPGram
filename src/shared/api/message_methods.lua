@@ -593,6 +593,7 @@ return function(telegram)
                 for _, message in ipairs(self.messages[chat_id] or {}) do
                     if message.id == state.unread_divider_id then
                         state.initial_focus_id, state.keep_position_id = message.id, nil
+                        state.read_jump_landing_pending = true
                         return true
                     end
                 end
@@ -600,7 +601,9 @@ return function(telegram)
             self.messages[chat_id] = {}
             state.resume_id, state.unread_after, state.unread_remaining = nil, 0, unread
             state.fallback_unread, state.fallback_read_id, state.unread_divider_id = unread, 0, nil
-            return self:request_history(chat_id, "initial", 0, 0)
+            local requested = self:request_history(chat_id, "initial", 0, 0)
+            state.read_jump_landing_pending = requested or nil
+            return requested
         end
         state.jump_error = nil
         state.jump = {read_id = read_id, deadline = love.timer.getTime() + 12}
@@ -658,6 +661,7 @@ return function(telegram)
         state.unread_sweep_pending = state.has_newer and chat and (tonumber(chat.unread_count) or 0) > 0 or nil
         state.resume_id, state.unread_after, state.unread_remaining, state.keep_position_id = nil, nil, nil, nil
         state.initial_focus_id = target.id
+        state.read_jump_landing_pending = true
     end
 
     function telegram:load_more_history(chat_id)

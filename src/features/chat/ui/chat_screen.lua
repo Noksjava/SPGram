@@ -12,6 +12,8 @@ local HEADER_HEIGHT = 56
 local CHAT_HEADER_HEIGHT = 64
 local INPUT_HEIGHT = 72
 local FOOTER_HEIGHT = 24
+local REPLY_HEIGHT = 31
+local CHAT_RAIL_WIDTH = 70
 local ITEM_HEIGHT = 76
 local NAV_ITEM_HEIGHT = math.floor(ITEM_HEIGHT / 3)
 local PIN_ICON = {"0011100", "0011100", "0001000", "0011100", "0111110", "0001000", "0001000"}
@@ -130,21 +132,30 @@ function messenger_screen.new(fonts, tg)
 end
 
 function messenger_screen:enter()
+    if self.tg.current_chat_id then return end
     self.draft_emoji_entities = nil
+    self.composer_reply = nil
     self.model.input = ""
     self.model.scroll = 0
     self.smooth_scroll = 0
     self.model.list_offset = 0
-    if self.tg.current_chat_id then
-        self:select_chat(self.tg.current_chat_id)
-    else
-        self:load_chats_for_mode()
-    end
+    self:load_chats_for_mode()
 end
 
 function messenger_screen:select_chat(chat_id, history_loaded)
     if self.tg.current_chat_id == chat_id then return end
+    self:save_chat_draft(self.tg.current_chat_id)
     self.tg:open_chat(chat_id, history_loaded)
+    local draft
+    for _, saved in ipairs(self.chat_drafts or {}) do
+        if saved.chat_id == chat_id then draft = saved; break end
+    end
+    self.model.input = draft and draft.text or ""
+    self.draft_emoji_entities = draft and draft.entities
+    self.composer_reply = draft and draft.reply
+    self.keyboard.visible = false
+    self.keyboard.edit_text = draft and draft.text
+    self.keyboard.edit_offset = draft and draft.caret
     self.model.scroll = 0
     self.sponsor_tail, self.sponsor_focus, self.sponsor_prompt = nil, nil, nil
     self.sponsor_inline = nil
@@ -154,11 +165,35 @@ function messenger_screen:select_chat(chat_id, history_loaded)
     self.composer_focus = nil
     self.cursor_highlight_timer = 0
     self.unread_sweep, self.conversation_edge_at, self.message_focus_motion = nil, nil, nil
+    self.read_jump_landing, self.read_jump_pressed_at, self.send_flash_at = nil, nil, nil
     self.nav_messages = {}
     self.nav_pos = {}
     if self.search_active and self.search_query ~= "" then
         self.tg:search_chat_messages(chat_id, self.search_query)
     end
+end
+
+function messenger_screen:composer_draft()
+    return {text = self.model.input, entities = self.draft_emoji_entities, reply = self.composer_reply,
+        caret = self.keyboard:caret(self.model.input)}
+end
+
+function messenger_screen:save_chat_draft(chat_id)
+    if not chat_id or not self.keyboard then return end
+    local forum = self.tg.forum
+    if forum and forum.chat_id == chat_id then
+        if forum.active then forum.drafts[forum.active.info.forum_topic_id] = self:composer_draft() end
+        return
+    end
+    self.chat_drafts = self.chat_drafts or {}
+    for i, draft in ipairs(self.chat_drafts) do
+        if draft.chat_id == chat_id then table.remove(self.chat_drafts, i); break end
+    end
+    if self.model.input == "" and not self.composer_reply then return end
+    local draft = self:composer_draft()
+    draft.chat_id = chat_id
+    table.insert(self.chat_drafts, 1, draft)
+    if #self.chat_drafts > 16 then table.remove(self.chat_drafts) end
 end
 
 function messenger_screen:select_list_chat(chat)
@@ -231,7 +266,10 @@ end
 
 function messenger_screen:select_list(target)
     if self:is_current_entry(target) then return end
-    if self.tg.current_chat_id then self.tg:close_chat() end
+    if self.tg.current_chat_id then
+        self:save_chat_draft(self.tg.current_chat_id)
+        self.tg:close_chat()
+    end
     self.list_kind = target.kind
     self.list_filter_id = target.id
     self.archive_mode = target.kind == "archive"
@@ -477,6 +515,10 @@ function messenger_screen:update(dt)
 end
 
 function messenger_screen:chat_list_width(w)
+    if media_settings.get("compact_chat_rail") and self.tg.current_chat_id and not self.search_active and not self.forward_mode
+        and not (self.tg.forum and not self.tg.forum.active) and w >= 480 then
+        return CHAT_RAIL_WIDTH
+    end
     return math.floor(w * (self.tg.current_chat_id and 0.30 or 0.50))
 end
 
@@ -613,11 +655,15 @@ function messenger_screen:draw()
         ui.button_hint("{confirm} — Open   {options} — Options",
             panel_x + 10, panel_y + 94, f.small, colors.muted, panel_w - 20)
     end
-    local transition = ui.motion_progress(love.timer.getTime() - self.conversation_motion_at, 0.24)
+    local transition = ui.motion_progress(love.timer.getTime() - self.conversation_motion_at, 0.38)
     if transition < 1 then
-        local slide = ui.panel_slide(transition * 0.24, 0.24, 12)
-        ui.rect(left_width + math.max(0, slide), HEADER_HEIGHT + 8, 2, CHAT_HEADER_HEIGHT - 16,
-            alpha_color(colors.accent, (1 - transition) * 0.8))
+        local track = right_width - 20
+        local head = math.floor(track * (1 - (1 - transition) ^ 2))
+        local tail = math.min(head, 86)
+        local y = HEADER_HEIGHT + CHAT_HEADER_HEIGHT - 4
+        local ink = alpha_color(colors.accent, 1 - transition)
+        if tail > 0 then ui.rect(left_width + 10 + head - tail, y, tail, 3, ink) end
+        ui.rect(left_width + 10 + head, y - 2, 4, 5, ink)
     end
     if not self.tg.comments_thread and not self.text_preview and not self.fullscreen_media then
         self:draw_delete_effect(love.timer.getTime())
@@ -640,7 +686,8 @@ function messenger_screen:draw()
         for _ in pairs(self.selected_messages) do count = count + 1 end
         hint = string.format("%d selected   {options} — Options   {back} — Clear selection", count)
     elseif self.composer_focus and chat and self:can_show_composer(chat) then
-        hint = "←/→ — Choose   {confirm} — Activate   ↑ — Messages" .. back_target
+        local actions = {"Type", "Media picker", "Send"}
+        hint = "←/→ — Choose   {confirm} — " .. actions[self.composer_focus] .. "   ↑ — Messages" .. back_target
     elseif chat then
         local message = self:focused_message()
         local kind = message and message.content and message.content["@type"]
@@ -680,7 +727,11 @@ function messenger_screen:draw()
     self:draw_edit_overlay(f, colors, w, h)
     if self.keyboard and self.keyboard.visible and not self.fullscreen_media
         and not self.tg.sticker_set_viewer then
-        self.keyboard:draw(self:keyboard_preview())
+        local text, placeholder = self:keyboard_preview()
+        local composing = not self.edit_mode and not self.search_active
+        local reply = composing and self.composer_reply and self.tg:sender_name(self.composer_reply)
+        local send_age = composing and self.send_flash_at and love.timer.getTime() - self.send_flash_at
+        self.keyboard:draw(text, placeholder, reply, send_age)
     end
     self:draw_sticker_pack(w, h)
     if self.sponsor_prompt then
@@ -852,16 +903,20 @@ function messenger_screen:draw_reader_transition(w, h, preview, thread)
     local motion = self.reader_motion
     if preview then
         if not motion or motion.preview ~= preview or motion.thread ~= thread or motion.chat_id ~= chat_id or motion.closing then
-            motion = {preview = preview, thread = thread, chat_id = chat_id, at = now}
+            local press = self.message_press
+            local author = preview.author_message
+            local start = press and author and press.id == author.id and now - press.at < 0.08 and press.at + 0.055 or now
+            motion = {preview = preview, thread = thread, chat_id = chat_id, at = start, presence = 0}
             self.reader_motion = motion
         end
-        local t = ui.motion_progress(now - motion.at, 0.22)
+        if now < motion.at then return end
+        local t = ui.motion_progress(now - motion.at, 0.36)
         motion.presence = 1 - (1 - t) ^ 3
     elseif motion and motion.thread == thread and motion.chat_id == chat_id then
         if not motion.closing then
             motion.closing, motion.at, motion.start = true, now, motion.presence
         end
-        local t = ui.motion_progress(now - motion.at, 0.18)
+        local t = ui.motion_progress(now - motion.at, 0.26)
         motion.presence = motion.start * (1 - t * t)
         if t == 1 then self.reader_motion = nil; return end
     else
@@ -869,7 +924,7 @@ function messenger_screen:draw_reader_transition(w, h, preview, thread)
         return
     end
     local age = motion.closing and 1 or now - motion.at
-    local offset = motion.closing and math.floor(14 * (1 - motion.presence) + 0.5) or ui.panel_slide(age, 0.22, 18)
+    local offset = motion.closing and math.floor(36 * (1 - motion.presence) + 0.5) or ui.panel_slide(age, 0.36, 46)
     self:draw_text_preview(w, h, motion.preview, offset, motion.presence, age)
 end
 
@@ -883,19 +938,20 @@ function messenger_screen:draw_reader_speaker(message, label, name, x, y, width,
         image = self.tg:chat_photo_image(sender.chat_id or message.chat_id)
     end
     local size = 44
-    local portrait_y = y + math.floor((height - size) / 2) - ui.panel_slide(age, 0.20, 10)
-    ui.retro_panel(x, portrait_y, size, size, colors.header, colors.accent)
+    local portrait_x = x + ui.panel_slide(age - 0.045, 0.30, 26)
+    local portrait_y = y + math.floor((height - size) / 2)
+    ui.retro_panel(portrait_x, portrait_y, size, size, colors.header, colors.accent)
     if image then
         local w, h = image:getWidth(), image:getHeight()
         local scale = (size - 8) / math.max(w, h)
         ui.set_color(colors.white)
-        love.graphics.draw(image, x + (size - w * scale) / 2, portrait_y + (size - h * scale) / 2, 0, scale)
+        love.graphics.draw(image, portrait_x + (size - w * scale) / 2, portrait_y + (size - h * scale) / 2, 0, scale)
     else
-        ui.printf(ui.first_char(name), x, portrait_y + (size - f.subtitle:getHeight()) / 2,
+        ui.printf(ui.first_char(name), portrait_x, portrait_y + (size - f.subtitle:getHeight()) / 2,
             size, "center", f.subtitle, colors.accent)
     end
-    local name_x = x + size + 10 + ui.panel_slide(age - 0.035, 0.18, 12)
-    local name_w = width - size - 26
+    local name_x = x + size + 10 + ui.panel_slide(age - 0.09, 0.33, 32)
+    local name_w = width - size - 58
     local label_y = y + math.floor((height - f.small:getHeight() - f.subtitle:getHeight() - 4) / 2)
     local name_y = label_y + f.small:getHeight() + 4
     local fitted = ui.fit(name, f.subtitle, name_w)
@@ -1093,6 +1149,9 @@ function messenger_screen:draw_text_preview(w, h, preview, offset, presence, age
             media_hint = string.format("←/→ — Media %d/%d   ", tp.album_index, #tp.album) .. media_hint
         end
         ui.button_hint(media_hint, left, hint_y, f.tiny, colors.accent, width)
+        if not tp.comment_thread and not tp.quote_selected and not tp.comment_selected and not tp.link_index then
+            ui.focus_corners(left + 2, photo_y + 2, width - 4, photo_h - 4, colors.accent)
+        end
         local hit_y = math.max(top, photo_y)
         tp.photo_hit = {x = left, y = hit_y, w = width, h = math.max(0, math.min(bottom, photo_y + photo_h) - hit_y)}
     end
@@ -1142,6 +1201,10 @@ function messenger_screen:draw_text_preview(w, h, preview, offset, presence, age
         hint = "↑ — Select quote   {back} — Close"
     elseif tp.comment and tp.scroll >= tp.max_scroll then
         hint = "↓ — Select comments   {back} — Close"
+    elseif tp.photo_hit then
+        hint = "{confirm} — Media   ↓ — Read   {back} — Close"
+    elseif tp.reader_links and #tp.reader_links > (tp.links_passed or 0) then
+        hint = "↓ — Read or select links   {back} — Close"
     elseif tp.max_scroll > 0 then
         hint = "D-pad — Scroll   L1/R1 — Page   {back} — Close"
     else
@@ -1499,14 +1562,19 @@ function messenger_screen:draw_notifications(f, colors, w, h)
     local notices = self.tg.notifications or {}
     if #notices == 0 then return end
     local now = love.timer.getTime()
-    local box_w, box_h = math.min(350, w - 32), 62
-    local x = w - box_w - 16
-    local bottom = h - INPUT_HEIGHT - 8
+    local reserve = self.tg.current_chat_id and 54 or 16
+    local box_w, box_h = math.min(350, w - reserve - 16), 62
+    local x = w - box_w - reserve
+    local bottom = h - self:composer_height() - 8
+    local effect_visible = not (self.keyboard and self.keyboard.visible) and not self.fullscreen_media
+        and not self.text_preview and not self.html_preview and not self.file_browser
+        and not self.tg.comments_thread and not self.tg.sticker_set_viewer
+        and not self.context_menu and not self.reaction_menu and not self.edit_mode and not self.sponsor_prompt
     for _, notice in ipairs(notices) do
         local age = now - (notice.created or now)
         if age >= 0 and age < 6 then
             local motion_age = now - (notice.motion_started or notice.created or now)
-            local slide = ui.panel_slide(motion_age, 0.26, 24)
+            local slide = ui.panel_slide(motion_age, 0.26, -18)
             local y = bottom - box_h + slide
             local title = self.tg:notification_title(notice)
             ui.retro_panel(x, y, box_w, box_h, colors.panel, colors.accent_dark)
@@ -1530,7 +1598,10 @@ function messenger_screen:draw_notifications(f, colors, w, h)
             end
             ui.text(ui.fit(notice.text or "", f.small, box_w - 78), x + 64, y + 34, f.small, colors.text)
             ui.rect(x + 4, y + box_h - 2, math.floor((box_w - 8) * (1 - age / 6)), 2, colors.green)
-            pixel_effects.notification_scan(x, y, box_w, motion_age, colors)
+            if effect_visible then
+                local effect_age = pixel_effects.visible_age(notice, now, notice.created or now, 6)
+                pixel_effects.notification_scan(x, y, box_w, effect_age, colors)
+            end
             bottom = bottom - box_h - 6
         end
     end
@@ -2052,6 +2123,9 @@ function messenger_screen:context_menu_items(message, reader)
         end
     end
     local has_reply = self.tg:message_reply(message) or (album and helpers.album_reply(self.tg, album))
+    if chat and message.chat_id == chat.id and not sponsors.channel(chat) and self.tg:chat_send_capabilities(chat) then
+        items[#items + 1] = {label = "Reply", action = "reply_message"}
+    end
     if reader and reader.link_rows then
         items[#items + 1] = {label = "Select a link", action = "reader_links"}
     end
@@ -2371,6 +2445,7 @@ function messenger_screen:draw_chat_list(left_width, h, background)
     ui.rect(left_width - 1, HEADER_HEIGHT, 1, list_h, colors.bg)
 
     local chat_list = self:get_visible_chat_list()
+    local compact = left_width == CHAT_RAIL_WIDTH
     self.chat_list_rows = self:layout_chat_list(chat_list, bottom)
     if self.list_kind == "archive" and #chat_list == 1 and chat_list[1].navigation == "main" then
         local status = self.tg.archive_load_error and "Could not load archive"
@@ -2424,8 +2499,8 @@ function messenger_screen:draw_chat_list(left_width, h, background)
     love.graphics.setScissor(0, HEADER_HEIGHT, left_width, list_h)
     for _, row in ipairs(self.chat_list_rows) do
         local chat, index, y, rh = row.chat, row.index, row.y, row.height
-        local is_selected = not self.header_focus and index == self.model.selected
         local is_current = self.tg.current_chat_id == chat.id
+        local is_selected = not self.header_focus and ((compact and is_current) or (not compact and index == self.model.selected))
         if is_selected then y = y - math.floor(lift / 2) end
 
         if chat.navigation then
@@ -2438,16 +2513,19 @@ function messenger_screen:draw_chat_list(left_width, h, background)
                 ui.focus_corners(6 + inset, y + 3 + inset, left_width - 12 - 2 * inset, rh - 6 - 2 * inset, colors.accent, lift)
             end
             local color = is_selected and colors.accent or colors.muted
-            draw_nav_icon(chat.navigation, 12, y + math.floor((rh - 13) / 2), color)
+            draw_nav_icon(chat.navigation, compact and math.floor((left_width - 14) / 2) or 12,
+                y + math.floor((rh - 13) / 2), color)
             local label = chat.title
             if chat.navigation == "saved" and not chat.id then
                 label = label .. "  …"
             end
-            ui.text(ui.fit(label, f.tiny, left_width - 42), 34, y + math.floor((rh - f.tiny:getHeight()) / 2), f.tiny, color)
+            if not compact then
+                ui.text(ui.fit(label, f.tiny, left_width - 42), 34, y + math.floor((rh - f.tiny:getHeight()) / 2), f.tiny, color)
+            end
         else
-            chat_item.draw(self, chat, 0, y, left_width, ITEM_HEIGHT, f, colors, is_selected, is_current)
+            chat_item.draw(self, chat, 0, y, left_width, ITEM_HEIGHT, f, colors, is_selected, is_current, compact)
 
-            if self.tg:chat_is_pinned(chat, self:chat_list_for(chat)) then
+            if not compact and self.tg:chat_is_pinned(chat, self:chat_list_for(chat)) then
                 ui.pixel_icon(PIN_ICON, left_width - 22, y + 6, is_selected and colors.accent or colors.muted, 2)
             end
         end
@@ -2464,11 +2542,14 @@ function messenger_screen:draw_chat_list(left_width, h, background)
 end
 
 function messenger_screen:draw_edge_nudge(at, x, y, width, now)
-    local progress = at and ui.motion_progress(now - at, 0.22) or 1
+    local progress = at and ui.motion_progress(now - at, 0.44) or 1
     if progress >= 1 then return end
-    local size = math.floor(math.min(width, 42) * (1 - progress) + 0.5)
-    ui.rect(x + math.floor((width - size) / 2), y - math.floor(math.sin(math.pi * progress) * 3 + 0.5),
-        size, 2, ui.colors.accent)
+    local size = math.floor(math.min(width, 110) * (1 - progress) + 0.5)
+    local left = x + math.floor((width - size) / 2)
+    local rise = math.floor(math.sin(math.pi * progress) * 10 + 0.5)
+    ui.rect(left, y - rise, size, 3, alpha_color(ui.colors.accent, 1 - progress))
+    ui.rect(left + math.floor(size / 4), y - rise - 5, math.ceil(size / 2), 2,
+        alpha_color(ui.colors.accent, (1 - progress) * 0.62))
 end
 
 local function measure_message(self, chat, message, max_bubble, padding, wrap_width, post_width)
@@ -2745,13 +2826,14 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
     local area_x = panel_x
     local area_y = HEADER_HEIGHT + CHAT_HEADER_HEIGHT
     local area_w = panel_w
-    local area_h = h - area_y - (self:can_show_composer(chat) and INPUT_HEIGHT or FOOTER_HEIGHT)
+    local area_h = h - area_y - (self:can_show_composer(chat) and self:composer_height() or FOOTER_HEIGHT)
     local now = love.timer.getTime()
     local history_state = self.tg.history_state and self.tg.history_state[chat.id]
     local finding_unread = history_state and history_state.unread_after ~= nil
     local live = self.tg.live_message_pings and self.tg.live_message_pings[chat.id]
     local live_age = live and now - live.created
-    local ping_color = self.tg:is_chat_muted(chat) and ui.notification_gray or colors.green
+    local muted_chat = self.tg:is_chat_muted(chat)
+    local ping_color = muted_chat and ui.notification_gray or colors.green
     if live_age and live_age >= 0 and live_age < 4 then
         local ping_x = panel_x + panel_w - 20
         local ping_y = HEADER_HEIGHT + 16
@@ -2802,7 +2884,9 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
         end
     end
 
-    local keep_position_id = history_state and history_state.keep_position_id
+    local geometry_changed = self.conv_area_w ~= area_w or self.conv_area_h ~= area_h
+    local keep_position_id = (history_state and history_state.keep_position_id)
+        or (geometry_changed and (self.display_cursor_id or self.message_cursor_id))
     local previous_position = keep_position_id and self.nav_pos[keep_position_id]
     local previous_scroll = self.smooth_scroll or self.model.scroll
     self.conv_area_x, self.conv_area_y = area_x, area_y
@@ -2841,7 +2925,7 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
 
     local max_bubble = math.floor(area_w * 0.85)
 
-    local wrap_width = math.min(max_bubble - padding * 2, 280)
+    local wrap_width = math.min(max_bubble - padding * 2, left_width == CHAT_RAIL_WIDTH and 360 or 280)
     local kind = chat.type and chat.type["@type"]
     local post_width
     if kind == "chatTypeSupergroup" or kind == "chatTypeBasicGroup" then
@@ -2896,6 +2980,10 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
                     end
                     self.message_cursor_id = messages[1].id
                     self.display_cursor_id = self.message_cursor_id
+                    if history_state.read_jump_landing_pending then
+                        self.read_jump_landing = {chat_id = chat.id, topic = topic, id = messages[1].id, at = now}
+                        history_state.read_jump_landing_pending = nil
+                    end
                     history_state.initial_focus_id = nil
                 else
                     new_scroll = new_scroll + previous_position.y - area_y
@@ -2945,6 +3033,7 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
     local settle = deleted and not deleted.thread and self:delete_effect_in_view(deleted)
         and ui.panel_slide(now - deleted.started, 0.28, -12) or 0
     local send_motion = self.tg.outgoing_motion
+    local sent = self.tg.delivery_feedback
     self.message_hits = {}
     self.media_hits = {}
     self.profile_hits = {}
@@ -2982,12 +3071,16 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
                 end
                 local sweep = self.unread_sweep
                 if sweep and sweep.chat_id == chat.id and sweep.id == unread_id then
-                    local progress = ui.motion_progress(now - sweep.at, 0.42)
+                    local progress = ui.motion_progress(now - sweep.at, 0.80)
                     if progress < 1 then
-                        local size = math.floor(line_w * (1 - (1 - progress) ^ 3))
-                        local glow = alpha_color(colors.accent, 0.95 * (1 - progress))
-                        ui.rect(center - half_label - size, line_y, size, 2, glow)
-                        ui.rect(center + half_label, line_y, size, 2, glow)
+                        local size = math.floor(line_w * (1 - (1 - progress) ^ 2))
+                        local glow = alpha_color(colors.accent, math.min(1, 1.5 * (1 - progress)))
+                        ui.rect(center - half_label - size, line_y - 1, size, 3, glow)
+                        ui.rect(center + half_label, line_y - 1, size, 3, glow)
+                        if size >= 4 then
+                            ui.rect(center - half_label - size, line_y - 2, 4, 5, glow)
+                            ui.rect(center + half_label + size - 4, line_y - 2, 4, 5, glow)
+                        end
                     end
                 end
             end
@@ -3021,8 +3114,9 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
             for _, member in ipairs(item.messages or {}) do self.nav_albums[member.id] = item.messages end
         end
         if y + height >= area_y and y <= area_y + area_h then
-            if report_visible and math.min(y + height, area_y + area_h) - math.max(y, area_y)
-                >= math.min(height, area_h) * 0.5 then
+            local visible_height = math.min(y + height, area_y + area_h) - math.max(y, area_y)
+            local active_row = report_visible and visible_height >= math.min(height, area_h) * 0.5
+            if active_row then
                 for _, message in ipairs(item.messages or {item.message}) do
                     viewed[#viewed + 1] = message
                 end
@@ -3034,12 +3128,19 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
             if settle ~= 0 and y + height >= deleted.y - 32 and y + height <= deleted.y + deleted.h + 8 then
                 draw_y = draw_y + settle
             end
-            local send_age
             if nav_msg and send_motion and send_motion.chat_id == chat.id and send_motion.id == nav_msg.id then
-                send_age = now - send_motion.at
-                draw_y = draw_y + ui.panel_slide(send_age, 0.25, 22)
+                draw_y = draw_y + ui.panel_slide(now - send_motion.at, 0.25, 22)
             end
             local focus_x, focus_w = area_x + 2, area_w - 4
+            local press = self.message_press
+            local squash = nav_msg and press and press.id == nav_msg.id
+                and ui.press_inset(now - press.at) or 0
+            if squash > 0 then
+                love.graphics.push()
+                love.graphics.translate(0, draw_y + height / 2)
+                love.graphics.scale(1, 1 - squash / 36)
+                love.graphics.translate(0, -draw_y - height / 2)
+            end
             if item.messages then
                 focus_x, focus_w = self:draw_album(item.messages, area_x, draw_y, area_w, height, max_bubble, padding, small_height, colors, item)
             else
@@ -3048,11 +3149,32 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
                 self:draw_message(item.message, area_x, draw_y, area_w, height, max_bubble, padding, wrap_width, small_height, line_height, colors, hit, post_width)
                 focus_x, focus_w = (hit.bubble_x or focus_x) - 2, (hit.bubble_w or focus_w) + 4
             end
-            if send_age then
-                pixel_effects.message_launch(focus_x, draw_y, focus_w, height, send_age, colors)
-            end
-            if live_age and live_age >= 0 and live_age < 2.4 and nav_msg and live.id == nav_msg.id then
+            if squash > 0 then love.graphics.pop() end
+            local received = live_age and live_age >= 0 and live_age < 2.4 and nav_msg and live.id == nav_msg.id
+            if received then
                 ui.rect(area_x + 5, y + 5, 3, math.min(26, height - 10), ping_color)
+            end
+            if active_row and nav_msg then
+                local event, created
+                if sent and sent.chat_id == chat.id and sent.id == nav_msg.id then
+                    event, created = sent, sent.at
+                elseif received and not muted_chat then
+                    event, created = live, live.created
+                end
+                if event then
+                    local effect_age = pixel_effects.visible_age(event, now, created, 2.4)
+                    pixel_effects.message_launch(focus_x, draw_y, focus_w, height, effect_age, colors)
+                end
+            end
+            local landing = self.read_jump_landing
+            if landing and nav_msg and landing.chat_id == chat.id and landing.topic == topic and landing.id == nav_msg.id
+                and now - landing.at < 1.15 then
+                local age = now - landing.at
+                local pulse = 1 - ui.motion_progress(age, 0.85)
+                ui.rect(focus_x + 2, draw_y + 1, 4, height - 2, alpha_color(colors.accent, 0.55 + 0.45 * pulse))
+                if pulse > 0 then
+                    ui.focus_corners(focus_x, draw_y, focus_w, height, colors.accent, math.floor(10 * pulse))
+                end
             end
             if not self.header_focus and not self.composer_focus and nav_msg and self.display_cursor_id == nav_msg.id then
                 self.message_focus_motion = self.message_focus_motion or {}
@@ -3235,6 +3357,10 @@ function messenger_screen:draw_read_jump(x, y, state, now, unread)
     local ink = has_unread and colors.accent or colors.muted
     ui.retro_panel(left, y - extra, w + extra, h + extra, colors.header,
         failed and colors.red or (progress > 0 and colors.accent or has_unread and colors.accent_dark or colors.panel_alt))
+    local press = self.read_jump_pressed_at and 1 - ui.motion_progress(now - self.read_jump_pressed_at, 0.34) or 0
+    if press > 0 then
+        ui.focus_corners(left, y - extra, w + extra, h + extra, colors.accent, math.floor(press * 9))
+    end
     local badge_top = y - extra
     if has_unread then
         local label = tostring(unread)
@@ -3281,7 +3407,11 @@ function messenger_screen:draw_read_jump(x, y, state, now, unread)
     ui.printf("R2", left, y + 25, w + extra, "center", font,
         failed and colors.red or (has_unread and colors.text or colors.muted))
     if progress > 0 then
-        ui.rect(left + 2, y + h - 2, math.floor((w + extra - 4) * progress + 0.5), 2, colors.accent, 1)
+        local span, rise = w + extra - 4, h + extra - 4
+        local edge = math.floor((span + rise) * progress + 0.5)
+        local bottom_fill = math.min(span, edge)
+        if bottom_fill > 0 then ui.rect(left + 2, y + h - 3, bottom_fill, 3, colors.accent) end
+        if edge > span then ui.rect(x + w - 3, y + h - 3 - edge + span, 3, edge - span, colors.accent) end
     end
     if failed then
         local width = font:getWidth(failed) + 14
@@ -3387,6 +3517,9 @@ function messenger_screen:draw_message(message, area_x, y, area_w, height, max_b
     end
     if sender_name then
         bubble_w = math.max(bubble_w, math.min(max_bubble, f.small:getWidth(sender_name) + padding * 2))
+    end
+    if self.tg:can_retry_message(message) then
+        bubble_w = math.max(bubble_w, math.min(card_limit, f.tiny:getWidth("00:00Retry") + 13 + padding * 2))
     end
     bubble_w = math.min(card_limit, math.max(
         bubble_w, helpers.reaction_rows_width(reactions) + padding * 2
@@ -3594,6 +3727,7 @@ function messenger_screen:draw_message(message, area_x, y, area_w, height, max_b
 
     if #reactions > 0 then
         local reactions_y = y + body_height - padding - small_height - reactions_height + helpers.reaction_gap
+        ui.rect(x + padding, reactions_y - 5, bubble_w - padding * 2, 1, colors.accent_dark)
         helpers.draw_reaction_rows(reactions, x + padding, reactions_y, f.tiny, colors, self.custom_emoji_image,
             self:reaction_feedback_for(message, reactions))
     end
@@ -3606,6 +3740,10 @@ end
 function messenger_screen:can_show_composer(chat)
     local text, media = self.tg:chat_send_capabilities(chat)
     return text or media
+end
+
+function messenger_screen:composer_height()
+    return INPUT_HEIGHT + (self.composer_reply and not self.sticker_link_mode and REPLY_HEIGHT or 0)
 end
 
 local function read_status_line(path)
@@ -3696,7 +3834,20 @@ function messenger_screen:draw_input(panel_x, panel_w, h)
     local send_x = panel_x + panel_w - 16 - send_w
     local enabled = self.model.input ~= ""
     self.composer_bounds = {}
-    ui.rect(panel_x, h - INPUT_HEIGHT, panel_w, INPUT_HEIGHT, colors.header)
+    local composer_h = self:composer_height()
+    ui.rect(panel_x, h - composer_h, panel_w, composer_h, colors.header)
+    if self.composer_reply then
+        local reply_y = h - composer_h + 3
+        local reply = self.composer_reply
+        local label = self.tg:sender_name(reply) .. " · " .. self.tg:message_text(reply)
+        local label_w = panel_w - 138
+        ui.retro_panel(x, reply_y, panel_w - 32, 25, colors.panel_alt, colors.accent_dark)
+        ui.rect(x + 2, reply_y + 4, 3, 17, colors.accent)
+        ui.text(ui.fit(label, f.tiny, label_w), x + 10, reply_y + 5, f.tiny, colors.text)
+        if self.composer_focus then
+            ui.button_hint("{options} — Clear", x + label_w + 17, reply_y + 5, f.tiny, colors.muted, 92)
+        end
+    end
     if text then
         self.composer_bounds[1] = {x = x, y = y, w = input_w, h = height}
         self.composer_bounds[3] = {x = send_x, y = y, w = send_w, h = height}
@@ -3714,6 +3865,10 @@ function messenger_screen:draw_input(panel_x, panel_w, h)
             (enabled or queued) and colors.accent or colors.accent_dark)
         ui.printf(queued and "Queued" or "Send", send_x, y + 13, send_w, "center",
             f.tiny, ui.contrasting_text(send_bg))
+        if not self.keyboard.visible then
+            local origin = x + input_w / 2
+            pixel_effects.composer_trail(origin, y - 3, send_x + send_w / 2 - origin, age, colors)
+        end
     end
     if media then
         self.composer_bounds[2] = {x = sticker_x, y = y, w = sticker_w, h = height}

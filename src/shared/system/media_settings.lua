@@ -85,6 +85,7 @@ local settings = {
     show_mouse_cursor = false,
     message_sound = true,
     ui_motion = true,
+    compact_chat_rail = true,
     startup_intro = true,
     check_updates_on_launch = true,
     wifi_keep_awake = false,

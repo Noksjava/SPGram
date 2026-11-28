@@ -1,5 +1,6 @@
 
 local ui = require("src.shared.ui.ui_kit")
+local pixel_effects = require("src.shared.ui.pixel_effects")
 local languages = require("src.shared.system.keyboard_languages")
 
 local keyboard = {}
@@ -264,10 +265,14 @@ function keyboard:navigate(dx, dy)
     return {kind = "nav"}
 end
 
-function keyboard:activate()
+function keyboard:flash_key(row, col)
     if love.timer then
-        self.key_press = {row = self.row, col = self.col, at = love.timer.getTime(), layout = self.layout}
+        self.key_press = {row = row, col = col, at = love.timer.getTime(), layout = self.layout}
     end
+end
+
+function keyboard:activate()
+    self:flash_key(self.row, self.col)
     if self.row > 0 and self.row <= #self.layout then
         local key = self.layout[self.row][self.col]
         if not key or key == "" then return nil end
@@ -392,7 +397,9 @@ function keyboard:keypressed(key)
         self:_sync_layout()
         return true, {kind = "nav"}
     elseif key == "pageup" or key == "pagedown" or key == "l1" or key == "r1" then
-        return true, self:move_cursor((key == "pageup" or key == "l1") and -1 or 1)
+        local left = key == "pageup" or key == "l1"
+        self:flash_key(0, left and 1 or 2)
+        return true, self:move_cursor(left and -1 or 1)
     elseif key == "up" then
         return true, self:navigate(0, -1)
     elseif key == "down" then
@@ -406,6 +413,7 @@ function keyboard:keypressed(key)
     elseif key == "return" or key == "kpenter" or key == "a" then
         return true, self:activate()
     elseif key == "backspace" or key == "x" then
+        self:flash_key(0, #EDIT_CONTROLS)
         return true, self:delete_key()
     end
     return false
@@ -473,6 +481,7 @@ function keyboard:draw_control_row(controls, row, x, y, available, height, small
         end
         ui.rect(key_x + pressed, y + pressed, width - 2 * pressed, height - pressed, bg, 4)
         ui.outline(key_x + pressed, y + pressed, width - 2 * pressed, height - pressed, outline, 4)
+        if pressed > 0 then ui.focus_corners(key_x, y, width, height, colors.accent, pressed * 2) end
         local cx, cy = key_x + width / 2, y + height / 2 + math.floor(pressed / 2)
         local ink = (enter or (active and not selected)) and ui.contrasting_text(bg) or colors.text
         if action == "lang" then
@@ -495,7 +504,7 @@ function keyboard:draw_control_row(controls, row, x, y, available, height, small
     end
 end
 
-function keyboard:draw(preview, placeholder)
+function keyboard:draw(preview, placeholder, reply_label, send_age)
     if not self.visible then return end
 
     local f = self.fonts.normal or self.fonts
@@ -509,7 +518,8 @@ function keyboard:draw(preview, placeholder)
     local draft_line = small:getHeight() + 3
     local draft_h = draft_line * 2 + 10
     local footer_h = math.max(22, tiny:getHeight() + 6)
-    local fixed_height = badge_h + draft_h + PAD + EDIT_HEIGHT + KEY_GAP + footer_h
+    local reply_height = reply_label and tiny:getHeight() + 6 or 0
+    local fixed_height = badge_h + draft_h + reply_height + PAD + EDIT_HEIGHT + KEY_GAP + footer_h
     local rows = #self.layout + 1
     local key_h = math.max(18, math.min(KEY_H, math.floor((ui.height() - fixed_height - 6) / rows) - KEY_GAP))
     local row_h = key_h + KEY_GAP
@@ -540,9 +550,12 @@ function keyboard:draw(preview, placeholder)
         ui.button_hint(pages, x + KB_W - 155, y + 5, tiny, colors.muted, 145)
     end
 
-    local draft_x, draft_y = x + PAD, y + badge_h
+    local draft_x, draft_y = x + PAD, y + badge_h + reply_height
     local draft_w = KB_W - PAD * 2
     local text_x, text_w = draft_x + 8, draft_w - 20
+    if reply_label then
+        ui.text(ui.fit("Reply to " .. reply_label, tiny, draft_w - 12), draft_x + 8, y + badge_h, tiny, colors.accent)
+    end
     ui.retro_panel(draft_x, draft_y, draft_w, draft_h, colors.bg, colors.accent_dark)
     if preview and preview ~= "" then
         local cache = self.draft_preview
@@ -576,7 +589,12 @@ function keyboard:draw(preview, placeholder)
 
     local key_y = draft_y + draft_h + PAD
     local press = self.key_press
-    local inset = press and press.layout == self.layout and ui.press_inset(love.timer.getTime() - press.at) or 0
+    local now = love.timer.getTime()
+    local inset = 0
+    if press and press.layout == self.layout and (press.visible_at or now - press.at < 0.35) then
+        press.visible_at = press.visible_at or now
+        inset = ui.press_inset(now - press.visible_at)
+    end
     self:draw_control_row(EDIT_CONTROLS, 0, x + PAD, key_y, KB_W - PAD * 2, EDIT_HEIGHT, small, tiny, colors, press, inset)
     key_y = key_y + EDIT_HEIGHT + KEY_GAP
     for row_idx, row in ipairs(self.layout) do
@@ -590,6 +608,7 @@ function keyboard:draw(preview, placeholder)
             local outline = selected and colors.accent or colors.muted
             ui.rect(key_x + press_inset, key_y + press_inset, kwidth - 2 * press_inset, key_h - press_inset, bg, 4)
             ui.outline(key_x + press_inset, key_y + press_inset, kwidth - 2 * press_inset, key_h - press_inset, outline, 4)
+            if press_inset > 0 then ui.focus_corners(key_x, key_y, kwidth, key_h, colors.accent, press_inset * 2) end
             local label = key
             if self.mode == "text" and self.shift ~= self.caps then label = upper_key(key) end
             ui.text(label, key_x + math.floor((kwidth - f:getWidth(label)) / 2),
@@ -600,6 +619,10 @@ function keyboard:draw(preview, placeholder)
     end
 
     self:draw_control_row(self.controls, self:_row_count(), x + PAD, key_y, KB_W - PAD * 2, key_h, small, tiny, colors, press, inset)
+    if send_age and send_age < 0.58 then
+        pixel_effects.composer_trail(draft_x + draft_w / 2, y + 1,
+            draft_w / 2 - 8, send_age, colors)
+    end
     ui.button_hint("{search} — Backspace   L1/R1 — Move cursor   {back} — Close",
         x + PAD, y + kb_h - footer_h + 3, tiny, colors.muted, KB_W - PAD * 2)
     self:draw_language_menu()

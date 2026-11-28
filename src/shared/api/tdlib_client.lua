@@ -468,6 +468,7 @@ function telegram:push_notification(notice)
             if notice.created - previous.created < 6 then
                 notice.count = (previous.count or 1) + 1
                 notice.motion_started = previous.motion_started or previous.created
+                notice.effect_started = previous.effect_started
             end
             table.remove(self.notifications, index)
         end

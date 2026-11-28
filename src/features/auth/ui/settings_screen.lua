@@ -40,7 +40,7 @@ local VISUAL_SUBMENUS = {performance = PERFORMANCE_SECTION, backgrounds = BACKGR
     retroscroll_select = RETROSCROLL_SELECT, retroscroll_color = RETROSCROLL_COLOR, retroscroll_motion = RETROSCROLL_MOTION}
 
 local SECTIONS = {
-    {id = "visual", label = "Visual settings", items = {"performance", "theme", "fonts", "ui_motion", "startup_intro", "backgrounds", "scale"},
+    {id = "visual", label = "Visual settings", items = {"performance", "theme", "fonts", "ui_motion", "compact_chat_rail", "startup_intro", "backgrounds", "scale"},
         icon = {"1111111", "1000001", "1010101", "1001001", "1111111", "0001000", "0011100"}},
     {id = "sounds", label = "Sounds", items = {"message_sound"},
         icon = {"0001000", "0011010", "1111001", "1111001", "1111001", "0011010", "0001000"}},
@@ -61,6 +61,7 @@ local ROW_ICONS = {
     theme = {"0011100", "0100010", "1010101", "1000001", "1010110", "0100100", "0011000"},
     fonts = {"0011100", "0100010", "1000001", "1111111", "1000001", "1000001", "1000001"},
     ui_motion = {"0010000", "0011000", "0011100", "0011110", "0011100", "0011000", "0010000"},
+    compact_chat_rail = {"1111111", "1010001", "1110001", "1010001", "1110001", "1010001", "1111111"},
     startup_intro = {"1111111", "1000001", "1010001", "1011001", "1010001", "1000001", "1111111"},
     wallpaper = {"1111111", "1000001", "1000101", "1010001", "1101011", "1000101", "1111111"},
     scale = {"1110111", "1000001", "1010101", "0001000", "1010101", "1000001", "1110111"},
@@ -222,7 +223,7 @@ end
 local ROW_LABELS = {
     exit_app = "Quit SPgram", logout = "Sign out", add_account = "Add account", profile = "View profile",
     update_github = "Updates", scale = "Interface scale", calibrate_faces = "Calibrate face buttons",
-    map_keys = "Map keys", fonts = "Interface font", ui_motion = "Interface motion",
+    map_keys = "Map keys", fonts = "Interface font", ui_motion = "Interface motion", compact_chat_rail = "Compact chat rail",
     keyboard_languages = "Keyboard languages", message_sound = "Message sound", startup_intro = "Startup intro",
     vibration_test = "Vibration test", minimize = "Minimize", wifi_radio = "Wi-Fi radio",
     wifi_keep_awake = "Keep Wi-Fi awake", reconnect = "Reconnect to Telegram", theme = "Theme",
@@ -268,7 +269,7 @@ local function row_content(self, item, active_key)
             false, ui.font_preview(item.option)
     end
     if id == "keyboard_language" then return item.label, enabled_label(keyboard_languages.enabled(item.code)) end
-    if id == "ui_motion" or id == "message_sound" or id == "startup_intro" then
+    if id == "ui_motion" or id == "compact_chat_rail" or id == "message_sound" or id == "startup_intro" then
         return label, enabled_label(media_settings.get(id))
     end
     if id == "wifi_radio" then return label, self.tg:wifi_radio_label() or "Toggle" end
@@ -303,7 +304,7 @@ function settings_screen:draw()
     if icon then ui.pixel_icon(icon, 24, 17, colors.accent) end
     local title_x = icon and 56 or 24
     local now = love.timer.getTime()
-    local slide = ui.panel_slide(now - (self.section_motion_at or -1), 0.22, self.section_motion_distance or 0)
+    local slide = ui.panel_slide(now - (self.section_motion_at or -1), 0.34, self.section_motion_distance or 0)
     ui.text(ui.fit(title, f.subtitle, w - title_x - 164), title_x + slide, 15, f.subtitle, colors.text)
     ui.button_hint("{back} — Back", w - 140, 18, f.tiny, colors.muted)
 
@@ -488,7 +489,7 @@ function settings_screen:activate_item(item)
         self.section_parent = {section = self.section, parent = self.section_parent,
             selection = self.selected_item, offset = self.scroll_offset}
         self.section = item.section
-        self.section_motion_at, self.section_motion_distance, self.focus_motion = self.pressed_at, 16, nil
+        self.section_motion_at, self.section_motion_distance, self.focus_motion = self.pressed_at, 42, nil
         self.selected_item, self.scroll_offset = 1, 0
         if self.section == RETROSCROLL_SELECT then
             self.retroscroll_items = {{id = "background_off"}}
@@ -552,8 +553,8 @@ function settings_screen:activate_item(item)
         end
     elseif item.id == "font_family" then
         ui.set_font_family(item.option.id)
-    elseif item.id == "ui_motion" then
-        media_settings.toggle("ui_motion")
+    elseif item.id == "ui_motion" or item.id == "compact_chat_rail" then
+        media_settings.toggle(item.id)
     elseif item.id == "keyboard_languages" then
         self.languages_open = true
         self.language_return_selection, self.language_return_offset = self.selected_item, self.scroll_offset
@@ -670,7 +671,7 @@ function settings_screen:keypressed(key)
                 self.callbacks.release_wallpaper_preview()
             end
             self.section, self.section_parent = previous.section, previous.parent
-            self.section_motion_at, self.section_motion_distance, self.focus_motion = love.timer.getTime(), -12, nil
+            self.section_motion_at, self.section_motion_distance, self.focus_motion = love.timer.getTime(), -36, nil
             self.selected_item, self.scroll_offset = previous.selection, previous.offset
             return
         end

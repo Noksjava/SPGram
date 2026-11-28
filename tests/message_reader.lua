@@ -575,7 +575,7 @@ do
         local enter_drawn = false
         drawn.Enter = nil
         kit.rect = function(x, y, w, h, color, radius)
-            if (w == 92 and h == 38) or (w == 86 and h == 35) then
+            if (w == 92 and h == 38) or (w == 84 and h == 34) then
                 assert(color == kit.colors.accent or color == typed.enter_color)
                 enter_drawn = true
             end
@@ -1674,6 +1674,11 @@ do
     assert(positions["Fixture Author"] < positions[text] and portrait_y + 36 < positions[text])
     assert(#reader.reader_links == 3)
     graphics.draw, graphics.print, tg.user_photo_image = draw_image, print_text, user_photo
+    screen:keypressed("down")
+    assert(reader.link_index == 1 and reader.link_flow)
+    screen:keypressed("down")
+    assert(reader.link_index == 2)
+    screen:keypressed("escape")
     screen:keypressed("y")
     for index, item in ipairs(screen.context_menu.items) do
         if item.action == "reader_links" then screen.context_menu.index = index; break end

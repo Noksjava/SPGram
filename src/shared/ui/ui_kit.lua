@@ -252,9 +252,9 @@ function ui.motion_progress(age, duration)
 end
 
 function ui.press_inset(age)
-    local t = ui.motion_progress(age, 0.14)
+    local t = ui.motion_progress(age, 0.24)
     if t == 1 then return 0 end
-    return math.floor(3 * (1 - t) ^ 2 + 0.5)
+    return math.floor(4 * (1 - t) ^ 1.5 + 0.5)
 end
 
 function ui.focus_lift(age)
@@ -271,7 +271,8 @@ function ui.navigation_lift(focus, item, now)
     if focus.item ~= item or focus.repeating or not focus.at then
         focus.item, focus.at, focus.repeating = item, now, false
     end
-    return math.max(0, ui.focus_lift(now - focus.at))
+    local t = ui.motion_progress(now - focus.at, 0.34)
+    return math.max(0, math.floor(math.sin(t * math.pi * 1.7) * (1 - t) * 14 + 0.5))
 end
 
 function ui.panel_slide(age, duration, distance)
@@ -280,14 +281,16 @@ function ui.panel_slide(age, duration, distance)
 end
 
 function ui.focus_corners(x, y, w, h, color, lift)
-    local edge = math.min(math.max(4, 8 + (lift or 0)), math.max(4, math.floor(math.min(w, h) / 2)))
+    local spread = lift or 0
+    local thickness = spread >= 4 and 3 or 2
+    local edge = math.min(8 + spread, math.max(4, math.floor(math.min(w, h) / 2)))
     for _, px in ipairs({x, x + w - edge}) do
-        ui.rect(px, y, edge, 2, color)
-        ui.rect(px, y + h - 2, edge, 2, color)
+        ui.rect(px, y, edge, thickness, color)
+        ui.rect(px, y + h - thickness, edge, thickness, color)
     end
-    for _, px in ipairs({x, x + w - 2}) do
-        ui.rect(px, y + 2, 2, edge - 2, color)
-        ui.rect(px, y + h - edge, 2, edge - 2, color)
+    for _, px in ipairs({x, x + w - thickness}) do
+        ui.rect(px, y + thickness, thickness, edge - thickness, color)
+        ui.rect(px, y + h - edge, thickness, edge - thickness, color)
     end
 end
 

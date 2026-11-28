@@ -31,16 +31,21 @@ return function(messenger_screen, layout)
 
     function messenger_screen:send()
         local chat = self.model:current_chat()
+        local target = self.composer_reply
+        local reply = target and chat and target.chat_id == chat.id
+            and {["@type"] = "inputMessageReplyToMessage", message_id = target.id} or nil
         local entities = {}
         local units = helpers.utf16_units(self.model.input)
         for _, entity in ipairs(self.draft_emoji_entities or {}) do
             if entity.offset + entity.length <= units then entities[#entities + 1] = entity end
         end
         if self.tg:chat_send_capabilities(chat) and self.model.input ~= ""
-            and self.tg:send_message(chat.id, self.model.input, nil, nil, nil, entities) then
+            and self.tg:send_message(chat.id, self.model.input, nil, reply, nil, entities) then
             self.send_flash_at = love.timer.getTime()
             self.draft_emoji_entities = nil
+            self.composer_reply = nil
             self.model.input = ""
+            self.keyboard:reset_caret()
             self.model.scroll = 0
         end
     end
@@ -72,6 +77,7 @@ return function(messenger_screen, layout)
         local chat_id = self.tg.current_chat_id
         local peer = self.tg:history_peer(chat_id)
         if not peer then return end
+        self.read_jump_pressed_at = love.timer.getTime()
         if (tonumber(peer.unread_count) or 0) == 0 then
             self:jump_to_newest()
         else
@@ -116,6 +122,7 @@ return function(messenger_screen, layout)
     function messenger_screen:reset_topic_view(draft)
         self.model.input = draft and draft.text or ""
         self.draft_emoji_entities = draft and draft.entities
+        self.composer_reply = draft and draft.reply
         self.model.scroll, self.smooth_scroll, self.model.max_scroll = 0, 0, 0
         self.message_cursor_id, self.display_cursor_id, self.composer_focus = nil, nil, nil
         self.cached_conversation_layout, self.read_jump_hold = nil, nil
@@ -123,6 +130,9 @@ return function(messenger_screen, layout)
         self.edit_mode, self.search_active, self.keyboard.visible = false, false, false
         self:set_search_query("", false)
         self.keyboard:reset_caret()
+        if draft and draft.caret then
+            self.keyboard.edit_text, self.keyboard.edit_offset = self.model.input, draft.caret
+        end
     end
 
     function messenger_screen:forum_picker_keypressed(key)
@@ -298,8 +308,12 @@ return function(messenger_screen, layout)
     function messenger_screen:open_stickers()
         local text, media = self.tg:chat_send_capabilities(self.model:current_chat())
         if not text and not media then return end
+        local picker = self.tg.sticker_set_viewer
+        while picker and picker.parent do picker = picker.parent end
+        local resume_keyboard = picker and picker.resume_keyboard or self.keyboard and self.keyboard.visible
         if self.keyboard then self.keyboard.visible = false end
-        self.tg.sticker_set_viewer = {home = true, focus = media and 1 or 3, text = text, media = media}
+        self.tg.sticker_set_viewer = {home = true, focus = media and 1 or 3, text = text, media = media,
+            resume_keyboard = resume_keyboard}
     end
 
     function messenger_screen:open_picker_category(home, index)
@@ -337,6 +351,7 @@ return function(messenger_screen, layout)
             self.composer_focus = 1
         elseif item.kind == "search" then
             pack.search_input = true
+            pack.draft_caret = self.keyboard:caret(self.model.input)
             self.keyboard:reset_caret()
             self.keyboard.visible, self.keyboard.mode = true, "text"
             self.keyboard:_sync_layout()
@@ -374,7 +389,10 @@ return function(messenger_screen, layout)
             if key == "left" or key == "up" then pack.focus = math.max(pack.media and 1 or 3, pack.focus - 1)
             elseif key == "right" or key == "down" then pack.focus = math.min(pack.text and 3 or 2, pack.focus + 1)
             elseif key == "return" or key == "kpenter" then self:open_picker_category(pack, pack.focus)
-            elseif key == "escape" then self.tg.sticker_set_viewer = nil end
+            elseif key == "escape" then
+                self.tg.sticker_set_viewer = nil
+                if pack.resume_keyboard then self.keyboard.visible = true end
+            end
             return
         end
         if pack.search_input then
@@ -383,11 +401,17 @@ return function(messenger_screen, layout)
                 local text = self.keyboard:commit_pinyin()
                 pack.query = self.keyboard:apply_edit(pack.query or "", {kind = "text", text = text})
                 self.tg:search_picker_gifs(pack.query)
+                self.keyboard.edit_text, self.keyboard.edit_offset = self.model.input, pack.draft_caret
+                pack.draft_caret = nil
             else
                 local _, result = self.keyboard:keypressed(key)
                 if result and result.kind == "enter" then self:picker_keypressed(pack, "f1")
                 elseif not self.keyboard.visible then pack.search_input = nil end
                 pack.query = self.keyboard:apply_edit(pack.query or "", result)
+                if not self.keyboard.visible and pack.draft_caret then
+                    self.keyboard.edit_text, self.keyboard.edit_offset = self.model.input, pack.draft_caret
+                    pack.draft_caret = nil
+                end
             end
             return
         end
@@ -676,6 +700,19 @@ return function(messenger_screen, layout)
         end
         if lines > 0 then preview.quote_selected = false end
         if lines < 0 and preview.comment_selected then preview.comment_selected = false end
+        if lines < 0 then preview.links_passed = nil end
+        if lines == 1 and preview == self.text_preview and preview.link_rows and not preview.comment_selected then
+            local old = preview.scroll or 0
+            for index = (preview.links_passed or 0) + 1, #preview.link_rows do
+                local line = preview.link_rows[index]
+                local row = line and line + (preview.media_end or 0)
+                if row and row > old and (row <= old + 2 or old >= max_scroll) then
+                    preview.link_flow = true
+                    self:focus_reader_link(preview, index)
+                    return
+                end
+            end
+        end
         preview.scroll = math.max(0, math.min(max_scroll, (preview.scroll or 0) + lines))
         if lines > 0 and preview.comment and preview.max_scroll and preview.scroll >= max_scroll then
             preview.comment_selected = true
@@ -1153,6 +1190,14 @@ return function(messenger_screen, layout)
         end
         if item.action == "retry_message" then
             self.tg:retry_message(cm.message)
+        elseif item.action == "reply_message" then
+            local chat = self.model:current_chat()
+            if chat and cm.message.chat_id == chat.id and not sponsored.channel(chat) and self.tg:chat_send_capabilities(chat) then
+                self.composer_reply, self.composer_focus = cm.message, 1
+                self.model.scroll = 0
+                self.keyboard.visible = true
+                if cm.reader then self.text_preview = nil end
+            end
         elseif item.action == "delete" then
             local properties = cm.receipt_lookup and cm.receipt_lookup.properties
             if not properties then return end
@@ -1375,15 +1420,22 @@ return function(messenger_screen, layout)
             local page = preview.page_size or 1
             if key == "escape" then
                 if preview.link_index and not preview.return_preview then
-                    preview.link_index = nil
+                    preview.link_index, preview.link_flow = nil, nil
                 else
                     self.tg.quote_lookup = nil
                     self.text_preview = preview.return_preview
                 end
             elseif (key == "y" or key == "options") and preview.link_index then
-                preview.link_index = nil
+                preview.link_index, preview.link_flow = nil, nil
             elseif preview.link_index then
-                if key == "up" then self:focus_reader_link(preview, preview.link_index - 1)
+                if key == "down" and preview.link_flow then
+                    preview.links_passed = preview.link_index
+                    preview.link_index, preview.link_flow = nil, nil
+                    self:scroll_text_preview(1, preview)
+                elseif key == "up" and preview.link_flow and preview.link_index == 1 then
+                    preview.link_index, preview.link_flow = nil, nil
+                    self:scroll_text_preview(-1, preview)
+                elseif key == "up" then self:focus_reader_link(preview, preview.link_index - 1)
                 elseif key == "down" then self:focus_reader_link(preview, preview.link_index + 1)
                 elseif key == "return" or key == "kpenter" then self:open_reader_link(preview) end
             elseif (key == "return" or key == "kpenter") and self.text_preview.quote_selected then
@@ -1532,6 +1584,10 @@ return function(messenger_screen, layout)
             if self:handle_virtual_keyboard(key) then return end
         end
         if self.composer_focus and self:allows_options() then
+            if self.composer_reply and (key == "y" or key == "options") then
+                self.composer_reply = nil
+                return
+            end
             if key == "up" then self.composer_focus = nil; return end
             if key == "down" then return end
             if key == "left" or key == "right" then
@@ -1812,10 +1868,15 @@ return function(messenger_screen, layout)
             if self.tg.current_chat_id then
                 if self.tg.forum and self.tg.forum.active then
                     local forum = self.tg.forum
-                    forum.drafts[forum.active.info.forum_topic_id] = {text = self.model.input, entities = self.draft_emoji_entities}
+                    forum.drafts[forum.active.info.forum_topic_id] = self:composer_draft()
                     self.tg:show_forum_topics(self.tg.current_chat_id)
                     self:reset_topic_view()
                     return
+                end
+                local current = self.tg.current_chat_id
+                self:save_chat_draft(current)
+                for index, chat in ipairs(self:get_visible_chat_list()) do
+                    if chat.id == current then self.model.selected = index; break end
                 end
                 self.tg:close_chat()
                 self.composer_focus = nil
@@ -2323,7 +2384,6 @@ return function(messenger_screen, layout)
                 if self.forward_mode then
                     self:choose_forward_destination(chat)
                 else
-                    self.model.input, self.draft_emoji_entities = "", nil
                     self:select_list_chat(chat)
                 end
             end

@@ -123,7 +123,11 @@ return function(messenger_screen)
                     below + (index - 1) * font:getHeight(), font, colors.text, emoji, self.custom_emoji_image)
             end
         end
-        helpers.draw_reaction_rows(reactions, x + padding, below + media.caption_h + helpers.reaction_gap,
+        local reactions_y = below + media.caption_h + helpers.reaction_gap
+        if #reactions > 0 then
+            ui.rect(x + padding, reactions_y - 5, bubble_w - padding * 2, 1, colors.accent_dark)
+        end
+        helpers.draw_reaction_rows(reactions, x + padding, reactions_y,
             self.fonts.tiny, colors, self.custom_emoji_image, self:reaction_feedback_for(first, reactions))
         local comment, count = helpers.album_comment_target(self.model:current_chat(), messages)
         local footer = y + height - (comment and 27 or 0)
@@ -162,7 +166,8 @@ return function(messenger_screen)
     function messenger_screen:draw_message_timestamp(message, time, right, y)
         local font, colors = self.fonts.tiny, ui.colors
         local state = self.tg:message_delivery(message)
-        local width = state == "read" and 15 or state and 11 or 0
+        local retry = state == "failed" and self.tg:can_retry_message(message)
+        local width = retry and font:getWidth("Retry") + 13 or state == "read" and 15 or state and 11 or 0
         ui.text(time, right - width - font:getWidth(time), y, font, colors.muted)
         local top = y + math.floor((font:getHeight() - 6) / 2)
         if state == "pending" then
@@ -171,16 +176,17 @@ return function(messenger_screen)
         elseif state == "failed" then
             ui.rect(right - 5, top, 2, 4, colors.red)
             ui.rect(right - 5, top + 5, 2, 2, colors.red)
+            if retry then ui.text("Retry", right - width + 4, y, font, colors.red) end
         elseif state == "sent" or state == "read" then
             local color = state == "read" and colors.accent or colors.muted
             local sent = self.tg.delivery_feedback
             if sent and sent.id == message.id and sent.chat_id == message.chat_id then
-                local lift = ui.focus_lift(love.timer.getTime() - sent.at)
-                if lift > 0 then
-                    top = top - math.floor(lift / 2)
+                local pulse = 1 - ui.motion_progress(love.timer.getTime() - (sent.effect_started or sent.at), 0.8)
+                if pulse > 0 then
+                    top = top - math.floor(pulse * 3)
                     color = colors.accent
                     ui.rect(right - 2, top - 1, 2, 2, color)
-                    ui.rect(right - 11 - math.floor(lift / 2), top + 2, 2, 2, color)
+                    ui.rect(right - 11 - math.floor(pulse * 3), top + 2, 2, 2, color)
                     ui.rect(right - 4, top + 8, 1, 1, color)
                 end
             end
