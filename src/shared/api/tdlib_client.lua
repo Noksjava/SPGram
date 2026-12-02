@@ -1,5 +1,6 @@
 local json = require("dkjson")
 local media_settings = require("src.shared.system.media_settings")
+local SYNC_NOTIFICATION_LIMIT, SYNC_NOTIFICATION_QUIET, SYNC_NOTIFICATION_TAIL = 100, 2, 30
 
 local NOTIFICATION_SCOPES = {
     "notificationSettingsScopePrivateChats",
@@ -166,6 +167,9 @@ function telegram:start(options)
     self.encryption_key_sent = false
     self.closed = false
     self.ready = false
+    self.connection_state = nil
+    self.notification_sync, self.notification_cutoff, self.notification_tail_until = nil, nil, nil
+    if not options.sign_in_only then self:begin_notification_sync() end
     self.auth_state = "starting"
     self.qr_link = ""
     self.qr_request_pending = false
@@ -233,6 +237,7 @@ function telegram:shutdown()
     self:stop_wifi_power()
     self:release_audio()
     self:release_video()
+    self:stop_direct_video_worker()
     self:close_profile_photo()
     if self.anim_in then
         self.anim_in:clear()
@@ -372,6 +377,7 @@ function telegram:reset_account_state()
     self.qr_requested_at = 0
     self.password_hint = ""
     self.notifications = {}
+    self.notification_sync, self.notification_cutoff, self.notification_tail_until = nil, nil, nil
     self.outgoing_motion, self.pending_message_retry = nil, nil
     self.live_message_pings = {}
     self.forward_origin_titles = {}
@@ -458,23 +464,77 @@ function telegram:record_message_ping(chat_id, message_id, now)
     return true
 end
 
-function telegram:push_notification(notice)
+function telegram:push_notification(notice, list)
     self.notifications = self.notifications or {}
+    list = list or self.notifications
     local ping = self.live_message_pings and self.live_message_pings[notice.chat_id]
     notice.motion_started = ping and ping.motion_started or notice.created
-    for index = #self.notifications, 1, -1 do
-        local previous = self.notifications[index]
+    for index = #list, 1, -1 do
+        local previous = list[index]
         if previous.chat_id == notice.chat_id then
             if notice.created - previous.created < 6 then
                 notice.count = (previous.count or 1) + 1
                 notice.motion_started = previous.motion_started or previous.created
                 notice.effect_started = previous.effect_started
             end
-            table.remove(self.notifications, index)
+            table.remove(list, index)
         end
     end
-    table.insert(self.notifications, 1, notice)
-    while #self.notifications > 3 do table.remove(self.notifications) end
+    table.insert(list, 1, notice)
+    while #list > 3 do table.remove(list) end
+end
+
+function telegram:begin_notification_sync()
+    self.notification_sync = self.notification_sync or {count = 0, notices = {}, audible = {}}
+    self.notification_sync.ready_at = nil
+end
+
+function telegram:notification_batch(date, now)
+    local batch = self.notification_sync
+    local historical = date and date > 0 and self.notification_cutoff and date <= self.notification_cutoff
+    if not batch then
+        if historical and self.notification_tail_until and now < self.notification_tail_until then return false end
+        return
+    end
+    if batch.ready_at and date and date > 0 and not historical then return end
+    batch.last_message_at = now
+    if batch.count > SYNC_NOTIFICATION_LIMIT then return false end
+    batch.count = batch.count + 1
+    if batch.count > SYNC_NOTIFICATION_LIMIT then
+        batch.notices, batch.audible = nil, nil
+        return false
+    end
+    return batch
+end
+
+function telegram:flush_notification_sync(now)
+    local batch = self.notification_sync
+    if not batch or not batch.ready_at or not self.ready
+        or now - math.max(batch.ready_at, batch.last_message_at or 0) < SYNC_NOTIFICATION_QUIET
+        or self.out_channel:getCount() > 0 then return end
+    self.notification_sync = nil
+    self.notification_tail_until = now + SYNC_NOTIFICATION_TAIL
+    if not batch.notices then return end
+    for chat_id in pairs(batch.audible) do
+        local chat = self.chats_by_id[chat_id] or self.archive_chats_by_id[chat_id]
+        if not self:is_chat_muted(chat) then
+            self:play_incoming_message_sound(now)
+            break
+        end
+    end
+    for index = #batch.notices, 1, -1 do
+        local notice = batch.notices[index]
+        local chat = self.chats_by_id[notice.chat_id] or self.archive_chats_by_id[notice.chat_id]
+        local already_visible = false
+        for _, live in ipairs(self.notifications) do
+            if live.chat_id == notice.chat_id then already_visible = true; break end
+        end
+        if not already_visible and notice.chat_id ~= self.current_chat_id and not self:is_chat_muted(chat) then
+            notice.created = now
+            self:push_notification(notice)
+            notice.motion_started = now
+        end
+    end
 end
 
 function telegram:play_incoming_message_sound(now)
@@ -515,10 +575,12 @@ end
 function telegram:update(dt)
     local now = love.timer.getTime()
     self:poll_video_seek(now)
+    self:poll_direct_video(now)
     self:collect_video_source(now)
     self:poll_media_decoder()
     self:poll_fullscreen_animation()
     self:poll()
+    self:flush_notification_sync(now)
     if self.ready and not self.foreground_media then self:request_custom_emojis() end
 
     if self.proxy_wait_start and not self.proxy_confirmed then
@@ -651,8 +713,17 @@ function telegram:handle(object)
             self:receive_channel_sponsors(tonumber(chat_id), tonumber(generation), object, love.timer.getTime())
         end
     elseif kind == "updateConnectionState" then
+        local previous = self.connection_state
         self.connection_state = object.state and object.state["@type"]
-        if self.connection_state == "connectionStateReady" then self.network_feedback_until = nil end
+        if self.connection_state == "connectionStateReady" then
+            self.network_feedback_until = nil
+            if self.notification_sync and previous ~= self.connection_state then
+                self.notification_sync.ready_at = love.timer.getTime()
+                self.notification_cutoff = os.time()
+            end
+        elseif self.connection_state and (self.notification_sync or (self.ready and not (self.options and self.options.sign_in_only))) then
+            self:begin_notification_sync()
+        end
     elseif kind == "updateAuthorizationState" then
         self:handle_authorization(object.authorization_state or {})
     elseif kind == "updateNewChat" then
@@ -708,6 +779,9 @@ function telegram:handle(object)
         local chat = self.chats_by_id[object.chat_id] or self.archive_chats_by_id[object.chat_id]
         if chat then
             chat.title = object.title
+            if self.search_sponsors then
+                self.search_chat_directory_revision = (self.search_chat_directory_revision or 0) + 1
+            end
             self:rebuild_chats()
         end
     elseif kind == "updateChatReadInbox" then

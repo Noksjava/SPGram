@@ -159,8 +159,10 @@ return function(telegram)
 
         local file_local = file["local"] or {}
 
-        if not format and file_local.path then
-            local ext = file_local.path:match("%.([^.]+)$")
+        if not format then
+            local document = message.content and message.content.document
+            local filename = document and document.file_name or file_local.path or ""
+            local ext = filename:lower():match("%.([^.]+)$")
             if ext == "webm" then format = "stickerFormatWebm"
             elseif ext == "tgs" then format = "stickerFormatTgs"
             end
@@ -223,7 +225,7 @@ return function(telegram)
     function telegram:sticker_image(message, measure)
         local file = self:choose_sticker_size(message)
         local image, width, height = self:animation_frame(file and self.stickers[file.id], measure)
-        if image or preferences.get("inline_animation") then return image, width, height end
+        if image then return image, width, height end
         local sticker = message.content and message.content.sticker
         local preview = self:media_thumbnail(sticker, nil, measure)
         if preview then return preview, preview:getWidth(), preview:getHeight() end

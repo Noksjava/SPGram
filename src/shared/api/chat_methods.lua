@@ -450,6 +450,9 @@ return function(telegram)
         if not chat or not chat.id then
             return
         end
+        if self.search_sponsors then
+            self.search_chat_directory_revision = (self.search_chat_directory_revision or 0) + 1
+        end
         local list = chat_list or primary_list(chat)
         local is_archive = same_list(list, ARCHIVE_LIST)
         chat.chat_list = list

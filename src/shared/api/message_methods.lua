@@ -1187,8 +1187,14 @@ return function(telegram)
             and self.me and sender.user_id == self.me.id
         if not from_me and not message.is_outgoing then
             local now = love.timer.getTime()
-            if self:record_message_ping(message.chat_id, message.id, now) and not self:is_chat_muted(chat) then
-                self:play_incoming_message_sound(now)
+            local batch = self:record_message_ping(message.chat_id, message.id, now)
+                and self:notification_batch(message.date, now)
+            if batch ~= false and not self:is_chat_muted(chat) then
+                if batch then
+                    batch.audible[message.chat_id] = true
+                else
+                    self:play_incoming_message_sound(now)
+                end
                 if self.current_chat_id ~= message.chat_id then
                     local formatted = message.content and message.content.caption
                     self:push_notification({
@@ -1198,7 +1204,7 @@ return function(telegram)
                         avatar_chat_id = sender and sender["@type"] == "messageSenderChat" and sender.chat_id or message.chat_id,
                         text = formatted and formatted.text ~= "" and formatted.text or self:message_text(message),
                         created = now,
-                    })
+                    }, batch and batch.notices)
                 end
             end
         end
@@ -1242,6 +1248,7 @@ return function(telegram)
                 return (a.id or 0) < (b.id or 0)
             end)
             self.messages[message.chat_id] = list
+            self.message_layout_revision = (self.message_layout_revision or 0) + 1
             prune_messages(message.chat_id, self)
         end
 
@@ -1272,6 +1279,7 @@ return function(telegram)
             for i, existing in ipairs(list) do
                 if existing.id == old_id then
                     list[i] = message
+                    self.message_layout_revision = (self.message_layout_revision or 0) + 1
                     return
                 end
             end
@@ -1318,6 +1326,7 @@ return function(telegram)
         for _, message in ipairs(list) do
             if message.id == update.message_id then
                 message.content = update.new_content
+                self.message_layout_revision = (self.message_layout_revision or 0) + 1
                 self.action_error = ""
                 self.action_status = "Message edited"
                 if self.current_chat_id == update.chat_id then
@@ -1330,17 +1339,20 @@ return function(telegram)
     function telegram:handle_message_interaction_info(update)
         local chat_id, message_id = update.chat_id, update.message_id
         if not chat_id or not message_id then return end
+        local changed = false
         local function apply(message)
             if message and message.id == message_id then
                 message.interaction_info = update.interaction_info
+                changed = true
             end
         end
         for _, message in ipairs(self.messages[chat_id] or {}) do
             apply(message)
         end
-        for _, message in ipairs(self.dialog_search_results[chat_id] or {}) do
+        for _, message in ipairs((self.dialog_search_results or {})[chat_id] or {}) do
             apply(message)
         end
+        if changed then self.message_layout_revision = (self.message_layout_revision or 0) + 1 end
         local chat = self.chats_by_id[chat_id] or self.archive_chats_by_id[chat_id]
         if chat then apply(chat.last_message) end
     end

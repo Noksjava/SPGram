@@ -126,7 +126,7 @@ return function(telegram)
         if not entry or not path then return end
         if not first_frame and (kind == "animation" or kind == "sticker")
             and not preferences.get("inline_animation") and self.manual_animation_entry ~= entry then return end
-        if first_frame and (entry.preview_ready or entry.preview_requested or entry.frames) then return end
+        if first_frame and (entry.preview_ready or entry.preview_requested or entry.preview_error or entry.frames) then return end
         if not first_frame and (entry.decode_requested or entry.frames) then return end
         local priority = self.manual_animation_entry == entry
         if not priority and self.anim_in.getCount
@@ -155,7 +155,7 @@ return function(telegram)
 
     function telegram:ensure_sticker_frames(file_id, first_frame)
         local entry = self.stickers[file_id]
-        if not entry or not entry.source_path or entry.decode_error then return end
+        if not entry or not entry.source_path or (not first_frame and entry.decode_error) then return end
         local format = self.sticker_format_by_file[file_id]
         if format == "stickerFormatWebm" or format == "stickerFormatTgs" then
             entry.autoplay = true
@@ -310,11 +310,12 @@ return function(telegram)
                     if not result.paths and result.error then
                         if result.first_frame then
                             entry.preview_requested = nil
+                            entry.preview_error = result.error
                         else
                             entry.decode_requested = nil
+                            entry.decode_error = result.error
                         end
-                        entry.status = "error"
-                        entry.decode_error = result.error
+                        entry.status = entry.image and "ready" or "error"
                         diag(self, string.format("MEDIA: decode fail %s id=%s %s", result.kind or "?", result.file_id, tostring(result.error)))
                         if not result.first_frame and entry.autoplay and result.kind ~= "animation" and result.kind ~= "sticker" then
                             entry.autoplay = false
@@ -375,7 +376,8 @@ return function(telegram)
                                 end
                             else
                                 entry.status = entry.image and "ready" or "error"
-                                entry.decode_error = "no decodable frames"
+                                if result.first_frame then entry.preview_error = "no decodable frames"
+                                else entry.decode_error = "no decodable frames" end
                             end
                         else
                             entry.status = entry.image and "ready" or "error"

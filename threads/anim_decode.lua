@@ -67,6 +67,7 @@ end
 local ffmpeg = os.getenv("SPGRAM_FFMPEG") or which("ffmpeg")
 local thumbnail_timeout = thumbnail and which("timeout")
 local ffprobe = not thumbnail and which("ffprobe")
+local tgs_renderer = not thumbnail and os.getenv("SPGRAM_TGS_RENDERER")
 local lottie_converter = not thumbnail and (os.getenv("LOTTIE_CONVERTER")
     or which("lottie_convert.py")
     or which("lottie_convert"))
@@ -171,7 +172,8 @@ local function finish(kind, file_id, paths, width, height, frame_dt, cached, fir
 end
 
 local function decode_job(job)
-    if not ffmpeg then
+    local tgs = job.kind == "sticker" and job.sticker_format == "stickerFormatTgs"
+    if not ffmpeg and not (tgs and tgs_renderer) then
         return {ok = false, kind = job.kind, file_id = job.file_id, first_frame = job.first_frame == true, error = "Playback needs FFmpeg. Original file kept."}
     end
     local out_dir = job.out_dir
@@ -207,24 +209,38 @@ local function decode_job(job)
     end
 
     local input_path = job.path
-    if job.kind == "sticker" and job.sticker_format == "stickerFormatTgs" then
-        if not lottie_converter then
-            return {
-                ok = false,
-                kind = job.kind,
-                file_id = job.file_id,
-                first_frame = job.first_frame == true,
-                error = "The TGS sticker converter is unavailable.",
-            }
-        end
+    if tgs then
         local size = file_size(job.path)
+        local error_message
         if not size or size > MAX_TGS_FILE_BYTES then
+            error_message = "Sticker file is too large."
+        elseif tgs_renderer then
+            local timing_path = out_dir .. "/timing"
+            local command = clean_env .. sh_quote(tgs_renderer) .. " " .. sh_quote(job.path)
+                .. " " .. sh_quote(out_dir) .. (job.first_frame and " preview" or " loop")
+                .. " >" .. sh_quote(timing_path) .. " 2>/dev/null"
+            local success = run(command)
+            local timing = read_file(timing_path) or ""
+            os.remove(timing_path)
+            local width, height, step = timing:match("^(%d+) (%d+) ([%d.]+)%s*$")
+            local paths = success and collect_paths(out_dir, MAX_FRAMES)
+            if paths and #paths > 0 and tonumber(width) and tonumber(height) and tonumber(step) then
+                local result = finish(job.kind, job.file_id, paths, tonumber(width), tonumber(height), tonumber(step), false, job.first_frame)
+                result.transient_dir = out_dir
+                return result
+            end
+            error_message = "Could not render the animated sticker."
+        elseif not lottie_converter then
+            error_message = "The TGS sticker converter is unavailable."
+        end
+        if error_message then
+            run("rm -rf " .. sh_quote(out_dir))
             return {
                 ok = false,
                 kind = job.kind,
                 file_id = job.file_id,
                 first_frame = job.first_frame == true,
-                error = "Sticker file is too large.",
+                error = error_message,
             }
         end
         input_path = out_dir .. "/tgs.gif"
@@ -236,6 +252,7 @@ local function decode_job(job)
             sh_quote(input_path)
         )
         if not run(command) or (file_size(input_path) or 0) == 0 then
+            run("rm -rf " .. sh_quote(out_dir))
             return {
                 ok = false,
                 kind = job.kind,

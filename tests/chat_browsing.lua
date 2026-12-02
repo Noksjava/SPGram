@@ -586,16 +586,35 @@ wrapping = 0
 long_chat.draw()
 assert(cold_wraps >= 400 and wrapping < 30, "A stable frame must only wrap visible rows")
 local list = long_chat.tg:get_messages(long_chat.chat_id)
-list[400].content = {["@type"] = "messageText", text = {text = "Edited in place"}}
+long_chat.tg:handle_message_content({chat_id = long_chat.chat_id, message_id = list[400].id,
+    new_content = {["@type"] = "messageText", text = {text = "Edited in place"}}})
 wrapping = 0
 long_chat.draw()
 assert(wrapping >= 400, "Edits must invalidate conversation layout")
-list[400].interaction_info = {reply_info = {reply_count = 1}}
+long_chat.tg:handle_message_interaction_info({chat_id = long_chat.chat_id, message_id = list[400].id,
+    interaction_info = {reply_info = {reply_count = 1}}})
 wrapping = 0
 long_chat.draw()
 assert(wrapping >= 400, "New comments or reactions must invalidate conversation layout")
+local layout = long_chat.screen.cached_conversation_layout
+local early_id = list[50].id
+local row = layout.message_rows[early_id]
+long_chat.screen.model.scroll = layout.offsets[row] - 120
+long_chat.screen.smooth_scroll = long_chat.screen.model.scroll
+long_chat.screen.message_cursor_id = early_id
+long_chat.draw()
+long_chat.focus(50)
+for _, hit in ipairs(long_chat.screen.message_hits) do
+    assert(hit.message.id < list[65].id, "The deep viewport must not draw newer offscreen messages")
+end
+assert(long_chat.screen.nav_messages[#long_chat.screen.nav_messages].id == list[#list].id)
+local cached_rows = long_chat.screen:get_visible_chat_list()
+assert(cached_rows == long_chat.screen:get_visible_chat_list())
+long_chat.tg.saved_chat_id = long_chat.chat_id
+local revised_rows = long_chat.screen:get_visible_chat_list()
+assert(revised_rows ~= cached_rows and #revised_rows == #cached_rows - 1)
 font.getWrap = wrap
-print("Stable conversation frames reuse the measured history and rebuild after edits and interaction updates")
+print("Chat rows were reused and deep history drew only visible messages while preserving navigation")
 
 do
     local original_wrap = font.getWrap

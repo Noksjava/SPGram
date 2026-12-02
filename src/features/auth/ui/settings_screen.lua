@@ -12,7 +12,7 @@ local FACE_ORDER = {4, 3, 1, 2}
 local PERFORMANCE_SECTION = {
     id = "performance", label = "Performance",
     items = {"memory_preset", "inline_animation", "profile_pictures", "autoplay_images", "video_thumbnails",
-        "small_texture_cache", "frame_rate", "vsync"},
+        "small_texture_cache", "direct_video", "frame_rate", "vsync"},
     icon = {"0001100", "0011000", "0110000", "1111110", "0011000", "0110000", "1100000"},
 }
 local PROFILE_SECTION = {
@@ -69,6 +69,7 @@ local ROW_ICONS = {
     inline_animation = {"1111111", "1000001", "1011001", "1011101", "1011001", "1000001", "1111111"},
     small_texture_cache = {"0111110", "1100011", "1011101", "1000001", "1011101", "1000001", "1111111"},
     frame_rate = {"0111110", "1000001", "1001001", "1011001", "1000001", "1000001", "0111110"},
+    direct_video = {"1111111", "1000001", "1010001", "1011001", "1010001", "1000001", "1111111"},
     vsync = {"1100110", "0010010", "0001010", "1010010", "1001000", "1000100", "0110011"},
     keyboard_languages = {"0000000", "1111111", "1000001", "1111111", "1010101", "1111111", "0000000"},
     wifi_radio = {"0111110", "1000001", "0011100", "0100010", "0001000", "0000000", "0001000"},
@@ -261,6 +262,10 @@ local function row_content(self, item, active_key)
     end
     if id == "scale" then return label, string.format("%.1f×", self.scale) end
     if id == "memory_preset" then return label, media_settings.memory_preset() end
+    if id == "direct_video" then
+        local low = media_settings.memory_preset() == "Low memory"
+        return "Video playback", not low and media_settings.get(id) and "Full" or "Convert only"
+    end
     if id == "frame_rate" then return label, tostring(performance.get_fps()) .. " FPS" end
     if id == "vsync" then return label, enabled_label(performance.get_vsync()) end
     if id == "fonts" then return label, ui.get_font_family().label end
@@ -577,6 +582,8 @@ function settings_screen:activate_item(item)
         ui.set_scale(self.scale)
     elseif item.id == "frame_rate" then
         performance.toggle()
+    elseif item.id == "direct_video" then
+        if media_settings.memory_preset() ~= "Low memory" then media_settings.toggle(item.id) end
     elseif item.id == "memory_preset" then
         media_settings.apply_memory_preset(media_settings.memory_preset() ~= "Low memory")
         self.tg:apply_memory_settings()

@@ -1,4 +1,5 @@
 local ui = require("src.shared.ui.ui_kit")
+local media_settings = require("src.shared.system.media_settings")
 local helpers = require("src.features.chat.ui.chat_screen_helpers")
 local draw_circle_image = helpers.draw_circle_image
 local decode_waveform = helpers.decode_waveform
@@ -354,7 +355,7 @@ return function(messenger_screen)
         return layout
     end
 
-    function messenger_screen:picker_item_image(item, preview)
+    function messenger_screen:picker_item_image(item, preview, focused)
         if item.kind == "gif" then
             local gif = item.value.animation
             if preview then
@@ -373,12 +374,15 @@ return function(messenger_screen)
             local has_image_thumb = thumb and thumb.file and (not thumb_format or thumb_format == "thumbnailFormatWebp"
                 or thumb_format == "thumbnailFormatJpeg" or thumb_format == "thumbnailFormatPng")
             local thumb_entry = has_image_thumb and self.tg.photos[thumb.file.id]
-            if not preview and (thumbnail or (thumb_entry and thumb_entry.status ~= "error")) then return thumbnail end
-            local animate = preview
+            local format = sticker.format and sticker.format["@type"]
+            local animate = preview or (focused and item.kind == "sticker"
+                and (format == "stickerFormatTgs" or format == "stickerFormatWebm")
+                and media_settings.get("inline_animation"))
+            if not animate and (thumbnail or (thumb_entry and thumb_entry.status ~= "error")) then return thumbnail end
             local message = {id = "picker:" .. file.id, content = {["@type"] = "messageSticker", sticker = sticker}}
-            self.tg:ensure_sticker(message, nil, not animate and item.kind ~= "emoji")
-            if animate then self.tg:ensure_animated_sticker(message, true)
-            elseif item.kind == "emoji" then self.tg:ensure_sticker_frames(file.id, true) end
+            self.tg:ensure_sticker(message, nil, not preview and item.kind ~= "emoji")
+            if animate then self.tg:ensure_animated_sticker(message, preview)
+            else self.tg:ensure_sticker_frames(file.id, true) end
             local entry = self.tg.stickers[file.id]
             return (animate and self.tg:animation_frame(entry))
                 or (entry and (entry.image or (entry.frames and entry.frames[1]))) or thumbnail

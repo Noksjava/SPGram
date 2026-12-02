@@ -274,6 +274,36 @@ screen:close_media_viewer()
 tg:collect_video_source(2)
 assert(not tg.active_video and requests[#requests].data["@type"] == "deleteFile")
 
+do
+    local direct = require("src.shared.api.direct_video")
+    local saved_getenv, saved_worker, saved_new = os.getenv, direct.worker, direct.new
+    local fixture_path = os.tmpname()
+    local fixture = assert(io.open(fixture_path, "wb"))
+    fixture:write("video fixture")
+    fixture:close()
+    os.getenv = function(key)
+        if key == "SPGRAM_DIRECT_VIDEO" then return "test runtime" end
+        return saved_getenv(key)
+    end
+    direct.worker = function() return {thread = {isRunning = function() return true end}} end
+    local released = false
+    local player = {play = function() end, poll = function() return false end,
+        release = function() released = true end}
+    direct.new = function(_, path) assert(path == fixture_path); return player end
+    local entry = assert(tg:request_video(attachment))
+    tg:load_video(entry.file_id, fixture_path)
+    assert(entry.status == "starting" and entry.direct == player)
+    tg:poll_direct_video(1)
+    assert(released and not entry.direct and entry.status == "decoding" and tg.video_conversion == entry)
+    tg:finish_video_conversion({name = entry.name, ok = false})
+    tg:release_video()
+    tg:collect_video_source(2)
+    tg.direct_video_worker = nil
+    os.getenv, direct.worker, direct.new = saved_getenv, saved_worker, saved_new
+    os.remove(fixture_path)
+end
+print("MKV attachments enter Direct playback and switch to Convert on decoder failure")
+
 for _, filename in ipairs({"fixture.M3U8", "fixture.mp4.txt"}) do
     attachment.content.document.file_name = filename
     assert(not tg:video_kind(attachment))
@@ -464,8 +494,8 @@ local live = setmetatable({
 }, {__index = client})
 local now = 10
 love.timer.getTime = function() return now end
-local function receive(chat_id, id, outgoing)
-    live:handle_new_message({id = id, chat_id = chat_id, is_outgoing = outgoing,
+local function receive(chat_id, id, outgoing, date)
+    live:handle_new_message({id = id, chat_id = chat_id, is_outgoing = outgoing, date = date,
         content = {["@type"] = "messageText", text = {text = "Fixture"}}})
 end
 receive(1, 21)
@@ -530,8 +560,49 @@ assert(live:is_chat_muted(channel))
 live:handle({["@type"] = "updateScopeNotificationSettings", scope = {["@type"] = "notificationSettingsScopeGroupChats"},
     notification_settings = {mute_for = 0}})
 assert(not live:is_chat_muted(group))
+
+local queued_updates = 0
+live.ready = true
+live.notifications = {}
+live.out_channel = {getCount = function() return queued_updates end}
+local function connection(state)
+    live:handle({["@type"] = "updateConnectionState", state = {["@type"] = state}})
+end
+connection("connectionStateUpdating")
+for index = 1, 6 do receive(2, 2000 + index) end
+receive(3, 2007)
+assert(#live.notifications == 0 and starts == 3)
+connection("connectionStateReady")
+local cutoff = live.notification_cutoff
+receive(2, 2008, nil, cutoff - 1)
+now = now + 3
+queued_updates = 1
+live:flush_notification_sync(now)
+assert(#live.notifications == 0 and starts == 3)
+queued_updates = 0
+live:flush_notification_sync(now)
+assert(#live.notifications == 1 and live.notifications[1].count == 7 and starts == 4)
+assert(live.notifications[1].motion_started == now)
+
+live.notifications = {}
+connection("connectionStateWaitingForNetwork")
+for index = 1, 100 do receive(2, 3000 + index) end
+connection("connectionStateReady")
+cutoff = live.notification_cutoff
+receive(2, 3101, nil, cutoff - 1)
+for index = 102, 1000 do receive(2, 3000 + index, nil, cutoff - 1) end
+assert(not live.notification_sync.notices and #live.notifications == 0 and starts == 4)
+now = now + 0.5
+receive(4, 4001, nil, cutoff + 1)
+assert(#live.notifications == 1 and live.notifications[1].chat_id == 4 and starts == 5)
+now = now + 3
+live:flush_notification_sync(now)
+receive(2, 4002, nil, cutoff - 1)
+assert(#live.notifications == 1 and starts == 5)
+receive(2, 4003, nil, cutoff + 1)
+assert(#live.notifications == 2 and starts == 6)
 media_preferences.set("message_sound", false)
-print("Live row pings, chat and inherited scope mute, overrides, and sound gating passed")
+print("Live notifications, mute, coalesced catch-up and suppression of a 1,000-message backlog passed")
 
 local image = {getWidth = function() return 16 end, getHeight = function() return 16 end}
 local converted, uploads, thumbnail_result = {}, 0, nil
@@ -771,3 +842,176 @@ do
     love.filesystem.read, love.filesystem.write = read, write
 end
 print("Memory presets migrate and persist, gate background media, preserve manual playback, and release textures")
+
+do
+    local Player = require("src.shared.api.direct_video")
+    local function channel()
+        local items = {}
+        return {push = function(_, item) items[#items + 1] = item end,
+            pop = function() return table.remove(items, 1) end,
+            getCount = function() return #items end,
+            clear = function() items = {} end}
+    end
+    local worker = {commands = channel(), events = channel(), images = channel(), sounds = channel(),
+        thread = {isRunning = function() return true end}}
+    local old_write, old_image, old_graphics = love.filesystem.write, love.image, love.graphics
+    local signal, uploads, textures, peak_textures = nil, 0, 0, 0
+    love.filesystem.write = function(path, text) assert(path == "direct-video-session"); signal = text; return true end
+    love.image = {newImageData = function(w, h, format, bytes)
+        assert(w == 2 and h == 2 and format == "rgba8" and #bytes == 16)
+        return {release = function() end}
+    end}
+    love.graphics = {newImage = function()
+        uploads = uploads + 1
+        textures = textures + 1
+        peak_textures = math.max(peak_textures, textures)
+        return {getWidth = function() return 2 end, getHeight = function() return 2 end,
+            replacePixels = function() uploads = uploads + 1 end, release = function() textures = textures - 1 end}
+    end}
+    local player = assert(Player.new(worker, "clip.mp4"))
+    local job = worker.commands:pop()
+    assert(job.kind == "play" and tostring(job.id) == signal)
+    local function header(id)
+        worker.events:push({id = id, kind = "start", width = 2, height = 2, audio = false, duration = 5})
+    end
+    local function frame(id, time)
+        worker.images:push({id = id, time = time, data = love.image.newImageData(2, 2, "rgba8", string.rep("\0", 16))})
+    end
+    player:play()
+    header(job.id)
+    frame(job.id, 0)
+    frame(job.id, 0.05)
+    assert(player:poll(1) and uploads == 1)
+    assert(player:poll(1.05) and player:poll(1.1) and uploads == 2)
+    player:pause()
+    local paused = player:tell()
+    assert(player:poll(1.5) and player:tell() == paused)
+    player:seek(2)
+    local seek = worker.commands:pop()
+    assert(seek.id ~= job.id and seek.position == 2 and tostring(seek.id) == signal)
+    worker.events:push({id = job.id, kind = "error"})
+    frame(job.id, 4)
+    header(seek.id)
+    frame(seek.id, 2)
+    assert(player:poll(2) and player:tell() == 2 and uploads == 3 and not player:isPlaying())
+    player:release()
+    assert(not player.image and worker.commands:pop().kind == "stop")
+
+    local old_audio, old_sound = love.audio, love.sound
+    local ffi = require("ffi")
+    local old_copy = ffi.copy
+    ffi.copy = function() end
+    local used, playing, audio_position = 0, false, 0
+    love.audio = {newQueueableSource = function()
+        return {getFreeBufferCount = function() return 10 - used end,
+            queue = function() used = used + 1; return true end,
+            isPlaying = function() return playing end, tell = function() return audio_position end,
+            play = function() playing = true; return true end,
+            pause = function() playing = false end,
+            stop = function() playing = false end, release = function() end}
+    end}
+    love.sound = {newSoundData = function()
+        return {getFFIPointer = function() return true end, release = function() end}
+    end}
+    local delayed = assert(Player.new(worker, "delayed-audio.mp4"))
+    local id = worker.commands:pop().id
+    local function sound(stamp)
+        worker.sounds:push({id = id, time = stamp, bytes = string.rep("\0", 5760)})
+    end
+    delayed:play()
+    worker.events:push({id = id, kind = "start", width = 2, height = 2, audio = true, duration = 5})
+    for index = 0, 4 do frame(id, index * 0.05) end
+    assert(delayed:poll(3) and delayed.presented == 1)
+    assert(delayed:poll(3.1) and delayed.presented == 2 and not playing)
+    sound(0.28)
+    frame(id, 0.5)
+    assert(delayed:poll(3.3) and delayed.presented == 3 and not playing)
+    sound(0.34)
+    sound(0.40)
+    assert(delayed:poll(3.32) and playing and delayed.next_frame)
+    audio_position = 0.01
+    assert(delayed:poll(3.52) and delayed.presented == 4 and math.abs(delayed:tell() - 0.52) < 0.001)
+    assert(not delayed:poll(5.5))
+    delayed:release()
+    used, audio_position = 0, 0
+
+    local refill = assert(Player.new(worker, "refill-audio.mp4"))
+    id = worker.commands:pop().id
+    refill:play()
+    worker.events:push({id = id, kind = "start", width = 2, height = 2, audio = true, duration = 5})
+    frame(id, 0)
+    frame(id, 0.2)
+    frame(id, 0.4)
+    for index = 0, 2 do sound(index * 0.06) end
+    assert(refill:poll(6) and playing)
+    used, playing = 0, false
+    sound(0.18)
+    assert(refill:poll(6.2) and refill.underruns == 1 and not playing)
+    for index = 4, 7 do sound(index * 0.06) end
+    assert(refill:poll(6.25) and playing)
+    used, playing = 0, false
+    assert(not refill:poll(6.5) and refill.failure == "repeated audio underruns")
+    refill:release()
+    used, audio_position = 0, 0
+
+    worker.audio_commands = channel()
+    worker.audio_thread = {isRunning = function() return true end}
+    local split = assert(Player.new(worker, "separate-audio.mp4"))
+    id = worker.commands:pop().id
+    assert(worker.audio_commands:pop().id == id)
+    split:play()
+    worker.events:push({id = id, kind = "start", width = 2, height = 2, audio = true, duration = 5})
+    for index = 0, 12 do frame(id, index * 0.1) end
+    assert(split:poll(7) and split.presented == 1)
+    assert(split:poll(7.25) and split.buffering and split:tell() == 0)
+    for index = 0, 2 do sound(index * 0.06) end
+    assert(split:poll(7.3) and playing and not split.buffering)
+    assert(split:poll(7.4) and split.presented == 2)
+    used, playing = 0, false
+    sound(0.18)
+    assert(split:poll(7.5) and split.buffering and math.abs(split:tell() - 0.1) < 0.001)
+    for index = 4, 7 do sound(index * 0.06) end
+    assert(split:poll(7.8) and not split.buffering)
+    split:release()
+    assert(worker.commands:pop().kind == "stop" and worker.audio_commands:pop().kind == "stop")
+    used, audio_position = 0, 0
+
+    local stalled = assert(Player.new(worker, "short-frame-stall.mp4"))
+    id = worker.commands:pop().id
+    worker.audio_commands:pop()
+    stalled:play()
+    worker.events:push({id = id, kind = "start", width = 2, height = 2, audio = true, duration = 8})
+    for index = 0, 60 do frame(id, index * 0.08) end
+    for index = 0, 9 do sound(index * 0.06) end
+    assert(stalled:poll(9) and stalled:poll(9.01) and playing)
+    for index = 1, 62 do
+        used = 8
+        sound(0.60 + (index - 1) * 0.12)
+        sound(0.66 + (index - 1) * 0.12)
+        assert(stalled:poll(9.01 + index * 0.08))
+    end
+    assert(stalled:poll(14.07))
+    assert(stalled:poll(14.15) and stalled.buffering and not playing)
+    local held = stalled:tell()
+    frame(id, 4.88)
+    assert(stalled:poll(14.5) and stalled:tell() == held)
+    for index = 62, 68 do frame(id, index * 0.08) end
+    assert(stalled:poll(14.7) and stalled.buffering and not playing)
+    assert(stalled:poll(14.85) and not stalled.buffering and playing and stalled:tell() == held)
+    assert(stalled:poll(15.15))
+    assert(stalled:poll(15.3))
+    assert(stalled:poll(15.45))
+    assert(stalled:poll(15.55) and stalled.buffering and not playing)
+    assert(not stalled:poll(18.1) and stalled.failure == "video buffer did not refill")
+    stalled:release()
+    assert(textures == 0 and peak_textures == 2)
+
+    local ending = assert(Player.new(worker, "audio-tail.mp4"))
+    ending.duration, ending.position = 5, 5.1
+    assert(ending:tell() == 5)
+    ending:release()
+    ffi.copy = old_copy
+    love.audio, love.sound = old_audio, old_sound
+    love.filesystem.write, love.image, love.graphics = old_write, old_image, old_graphics
+end
+print("Direct playback recovers from short audio and frame stalls, times out stalled video, coalesces seeks and releases on Back")

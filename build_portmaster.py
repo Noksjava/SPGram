@@ -31,6 +31,7 @@ ROOT_FILES = {
     "src/shared/system/performance_trace.lua", "threads/performance_log.lua",
     "src/shared/api/network_recovery.lua", "src/shared/api/wifi_power.lua", "threads/wifi_power.lua",
     "intro/spgram-intro.ogv", "src/shared/ui/startup_intro.lua", "src/shared/ui/pixel_effects.lua",
+    "src/shared/api/direct_video.lua", "threads/direct_video.lua",
 }
 
 
@@ -166,6 +167,18 @@ def package(version, repository, output, include_app_credentials=False, chat_pre
         raise ValueError("TDLib binary does not report the pinned upstream revision")
     native = {"tdlib": {"revision": TDLIB_REVISION, "sha256": hashlib.sha256(elf).hexdigest()}}
     executables = {launcher}
+    tgs_runtime = ROOT / "lib/spgram-tgs"
+    if release_candidate and not tgs_runtime.is_file():
+        raise ValueError("Build the TGS renderer with tools/build-tgs-runtime.py before packaging a release.")
+    if tgs_runtime.is_file():
+        renderer = tgs_runtime.read_bytes()
+        if renderer[:6] != b"\x7fELF\x02\x01" or renderer[18:20] != b"\xb7\x00":
+            raise ValueError("Expected an AArch64 ELF64 TGS renderer")
+        runtime_path = "telegramsp/runtime/spgram-tgs"
+        entries[runtime_path] = renderer
+        native["tgs"] = {"sha256": hashlib.sha256(renderer).hexdigest()}
+        executables.add(runtime_path)
+        entries["telegramsp/licenses/LICENSE.rlottie.txt"] = (ROOT / "licenses/LICENSE.rlottie.txt").read_bytes()
     if video_runtime is not None:
         converter = (video_runtime / "ffmpeg").read_bytes()
         if converter[:6] != b"\x7fELF\x02\x01" or converter[18:20] != b"\xb7\x00":
@@ -174,6 +187,15 @@ def package(version, repository, output, include_app_credentials=False, chat_pre
         entries[runtime_path] = converter
         native["ffmpeg"] = {"sha256": hashlib.sha256(converter).hexdigest()}
         executables.add(runtime_path)
+        direct_path = ROOT / "lib/spgram-video"
+        if direct_path.is_file():
+            direct = direct_path.read_bytes()
+            if direct[:6] != b"\x7fELF\x02\x01" or direct[18:20] != b"\xb7\x00":
+                raise ValueError("Expected an AArch64 ELF64 direct video player")
+            direct_name = "telegramsp/runtime/spgram-video"
+            entries[direct_name] = direct
+            native["direct_video"] = {"sha256": hashlib.sha256(direct).hexdigest()}
+            executables.add(direct_name)
         for notice in ("FFmpeg-LICENSE.txt", "ffmpeg-source.tar.xz"):
             entries[f"telegramsp/licenses/{notice}"] = (video_runtime / notice).read_bytes()
 

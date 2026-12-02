@@ -93,6 +93,7 @@ local settings = {
     profile_pictures = true,
     video_thumbnails = true,
     small_texture_cache = false,
+    direct_video = true,
 }
 
 local low_memory = {

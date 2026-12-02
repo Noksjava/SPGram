@@ -28,6 +28,13 @@ export XDG_DATA_HOME="$CONFDIR"
 export XDG_CONFIG_HOME="$CONFDIR"
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export TG_CONFIG="$CONFDIR/telegram.conf"
+if [ -x "$GAMEDIR/runtime/spgram-tgs" ]; then
+  export SPGRAM_TGS_RENDERER="$GAMEDIR/runtime/spgram-tgs"
+fi
+if [ -x "$GAMEDIR/runtime/spgram-video" ]; then
+  export SPGRAM_DIRECT_VIDEO="$GAMEDIR/runtime/spgram-video"
+  export SPGRAM_VIDEO_LOG="$CONFDIR/video-playback.log"
+fi
 if [ -x "$GAMEDIR/runtime/ffmpeg" ] && "$GAMEDIR/runtime/ffmpeg" -version >/dev/null 2>&1; then
   export SPGRAM_FFMPEG="$GAMEDIR/runtime/ffmpeg"
   printf '%s\n' 'Video runtime: bundled FFmpeg.'

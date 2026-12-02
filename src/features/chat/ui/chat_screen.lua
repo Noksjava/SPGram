@@ -290,38 +290,51 @@ function messenger_screen:archive_current_chat(archive)
 end
 
 function messenger_screen:get_visible_chat_list()
-    if self.forward_mode then
-        local rows = {{navigation = "saved", title = "Saved Messages", id = self.tg.saved_chat_id}}
-        local chats = self.list_kind == "archive" and self.tg.archive_chats
-            or self.list_kind == "filter" and ((self.tg.filter_chats or {})[self.list_filter_id] or {}) or self.tg.chats
-        for _, chat in ipairs(chats or {}) do
-            if not self.tg:is_saved_messages(chat.id) then rows[#rows + 1] = chat end
-        end
-        return rows
-    end
-    if self.search_active and self.search_query ~= "" then
-        local peer_results = self.tg.search_sponsors
-        local peers = peer_results and peer_results.items or {}
-        return sponsors.search_rows(self.tg.search_chat_results or {},
-            peers, self.tg.public_search_results or {}, function(id)
+    if not self.forward_mode and self.search_active and self.search_query ~= "" then
+        local local_chats, public_chats = self.tg.search_chat_results, self.tg.public_search_results
+        local peers = self.tg.search_sponsors and self.tg.search_sponsors.items
+        local local_count, public_count, peer_count = #(local_chats or {}), #(public_chats or {}), #(peers or {})
+        local revision = peer_count > 0 and self.tg.search_chat_directory_revision
+        local cache = self.search_chat_cache
+        if cache and cache.local_chats == local_chats and cache.public_chats == public_chats and cache.peers == peers
+            and cache.local_count == local_count and cache.public_count == public_count and cache.peer_count == peer_count
+            and cache.revision == revision then return cache.rows end
+        local rows = sponsors.search_rows(local_chats or {}, peers or {}, public_chats or {}, function(id)
                 return self.tg.chats_by_id[id] or self.tg.archive_chats_by_id[id]
             end)
-    end
-    if self.list_kind == "archive" then
-        local rows = {{navigation = "main", title = "Back to Chats"}}
-        for _, chat in ipairs(self.tg.archive_chats) do rows[#rows + 1] = chat end
+        self.search_chat_cache = {local_chats = local_chats, public_chats = public_chats, peers = peers,
+            local_count = local_count, public_count = public_count, peer_count = peer_count, revision = revision, rows = rows}
         return rows
     end
-    if self.list_kind == "filter" then
-        return (self.tg.filter_chats or {})[self.list_filter_id] or {}
+    local archive, folder = self.list_kind == "archive", self.list_kind == "filter"
+    local chats = self.tg.chats
+    if archive then chats = self.tg.archive_chats
+    elseif folder then chats = (self.tg.filter_chats or {})[self.list_filter_id] end
+    local count, saved = #(chats or {}), self.tg.saved_chat_id
+    local me = self.tg.me and self.tg.me.id
+    local cache = self.visible_chat_cache
+    if cache and cache.kind == self.list_kind and cache.forward == self.forward_mode
+        and cache.source == chats and cache.count == count and cache.saved == saved and cache.me == me then return cache.rows end
+    local rows
+    if self.forward_mode then
+        rows = {{navigation = "saved", title = "Saved Messages", id = saved}}
+    elseif archive then
+        rows = {{navigation = "main", title = "Back to Chats"}}
+    elseif folder then
+        rows = chats or {}
+    else
+        rows = {{navigation = "saved", title = "Saved Messages", id = saved},
+            {navigation = "archive", title = "Archived Chats"}}
     end
-    local rows = {
-        {navigation = "saved", title = "Saved Messages", id = self.tg.saved_chat_id},
-        {navigation = "archive", title = "Archived Chats"},
-    }
-    for _, chat in ipairs(self.tg.chats or {}) do
-        if not self.tg:is_saved_messages(chat.id) then rows[#rows + 1] = chat end
+    if not folder or self.forward_mode then
+        for _, chat in ipairs(chats or {}) do
+            if (archive and not self.forward_mode) or not self.tg:is_saved_messages(chat.id) then
+                rows[#rows + 1] = chat
+            end
+        end
     end
+    self.visible_chat_cache = {kind = self.list_kind, forward = self.forward_mode, source = chats,
+        count = count, saved = saved, me = me, rows = rows}
     return rows
 end
 
@@ -633,7 +646,7 @@ function messenger_screen:draw()
 
     local chat = self.model:current_chat()
     self.read_jump_hit = nil
-    if not chat then self.cached_conversation_layout = nil end
+    if not chat then self.cached_conversation_layout, self.conversation_navigation = nil, nil end
     local forum = self.tg.forum
     local view_id = forum and forum.active or chat and chat.id or false
     if self.conversation_motion_id ~= view_id then
@@ -1510,7 +1523,7 @@ function messenger_screen:draw_sticker_pack(w, h)
                 if item.label then
                     ui.text(ui.fit(item.label, f.small, item.w - 20), left + 10, top + 7, f.small, ink)
                 else
-                    local image = self:picker_item_image(item, false)
+                    local image = self:picker_item_image(item, false, focused and not pack.preview)
                     if image then
                         local scale = math.min((item.w - 10) / image:getWidth(), (item.h - 10) / image:getHeight())
                         love.graphics.setColor(1, 1, 1, 1)
@@ -1913,6 +1926,7 @@ function messenger_screen:draw_fullscreen_media(w, h)
             if not entry then progress_text = "Video is unavailable."
             elseif entry.status == "error" then progress_text = entry.decode_error
             elseif entry.status == "waiting" then progress_text = "Finishing previous video…"
+            elseif entry.status == "starting" then progress_text = "Starting video…"
             elseif entry.status == "decoding" then
                 progress_text = "Preparing video…"
                 if entry.converted_seconds and entry.duration > 0 then
@@ -1964,6 +1978,9 @@ function messenger_screen:draw_fullscreen_media(w, h)
         local panel_x = (w - panel_w) / 2
         local panel_y = video_panel_y
         ui.rect(panel_x, panel_y, panel_w, 55, {0.08, 0.09, 0.12, 0.96}, 8)
+        if video_entry and video_entry.direct and video_entry.direct.buffering then
+            ui.text("Buffering video…", panel_x + 44, panel_y + 35, self.fonts.tiny, ui.colors.muted)
+        end
 
         local button_x, button_y = panel_x + 12, panel_y + 12
         love.graphics.setColor(1, 1, 1, 1)
@@ -2618,17 +2635,6 @@ end
 
 local empty_history = {}
 
-local function matches_history(snapshot, messages)
-    if #snapshot ~= #messages then return false end
-    for index, message in ipairs(messages) do
-        local saved = snapshot[index]
-        if saved.message ~= message or saved.content ~= message.content
-            or saved.interaction ~= message.interaction_info or saved.reply ~= message.reply_to
-            or saved.forward ~= message.forward_info then return false end
-    end
-    return true
-end
-
 local function sponsored_text(ad)
     local content = ad and ad.content
     local text = content and content["@type"] == "messageText" and content.text and content.text.text
@@ -2646,21 +2652,19 @@ function messenger_screen:conversation_layout(chat, messages, sponsored, bot, wi
     local me = self.tg.me and self.tg.me.id
     local channel = chat.type and chat.type["@type"] == "chatTypeSupergroup" and chat.type.is_channel
     local year = os.date("%Y")
+    local revision = self.tg.message_layout_revision
     local layout = self.cached_conversation_layout
     if not layout or layout.chat ~= chat.id or layout.messages ~= messages or layout.sponsors ~= sponsored
         or layout.bot ~= bot or layout.width ~= width or layout.post_width ~= post_width or layout.me ~= me
         or layout.channel ~= channel or layout.unread_id ~= unread_id
         or layout.year ~= year or layout.normal ~= f.normal or layout.small ~= f.small
-        or layout.tiny ~= f.tiny or layout.subtitle ~= f.subtitle or not matches_history(layout.snapshot, messages) then
+        or layout.tiny ~= f.tiny or layout.subtitle ~= f.subtitle or layout.revision ~= revision then
         local items = conversation_items(messages, unread_id)
         if not bot then items = sponsors.spaced_items(items, sponsored) end
         layout = {chat = chat.id, messages = messages, sponsors = sponsored, bot = bot, width = width, post_width = post_width,
             channel = channel, unread_id = unread_id, me = me, year = year, normal = f.normal, small = f.small, tiny = f.tiny,
-            subtitle = f.subtitle, items = items, heights = {}, snapshot = {}, total_height = 0}
-        for index, message in ipairs(messages) do
-            layout.snapshot[index] = {message = message, content = message.content, interaction = message.interaction_info,
-                reply = message.reply_to, forward = message.forward_info}
-        end
+            subtitle = f.subtitle, items = items, heights = {}, offsets = {}, revision = revision, total_height = 0,
+            message_rows = {}, navigation = {}, album_members = {}, sponsor_rows = {}}
         layout.tail_ad = not bot and sponsored and sponsored.spacing == 0 and sponsored.messages[1]
         layout.tail_text = sponsored_text(layout.tail_ad)
         layout.tail_height = sponsored_height(layout.tail_text, f.small, width)
@@ -2694,6 +2698,23 @@ function messenger_screen:conversation_layout(chat, messages, sponsored, bot, wi
             end
             layout.heights[i] = height
             layout.total_height = layout.total_height + (height or 0) + (item.channel_sponsor and 0 or 6)
+            layout.offsets[i] = layout.total_height
+            local message = item.messages and item.messages[1] or item.message
+            if message then
+                layout.message_rows[message.id] = i
+                layout.navigation[#layout.navigation + 1] = message
+                if item.messages then
+                    for _, member in ipairs(item.messages) do
+                        layout.message_rows[member.id] = i
+                        layout.album_members[member.id] = item.messages
+                    end
+                end
+            elseif item.channel_sponsor and height > 0 then
+                layout.sponsor_rows[#layout.sponsor_rows + 1] = i
+            end
+        end
+        for i = #layout.offsets, 1, -1 do
+            layout.offsets[i] = layout.total_height - (layout.offsets[i - 1] or 0)
         end
         self.cached_conversation_layout = layout
     end
@@ -2954,47 +2975,33 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
     if self.model.scroll < 0 then self.model.scroll = 0 end
     local focus_id = history_state and history_state.initial_focus_id
     local anchor_id = focus_id or (previous_position and keep_position_id)
-    if anchor_id and not self.search_active then
-        local height_from_bottom = tail
-        for i = #items, 1, -1 do
-            local item = items[i]
-            height_from_bottom = height_from_bottom + (heights[i] or 0) + (item.channel_sponsor and 0 or 6)
-            local messages = item.messages or (item.message and {item.message}) or {}
-            local matched
-            for _, message in ipairs(messages) do
-                if message.id == anchor_id then
-                    matched = true
-                    break
-                end
+    local anchor_row = anchor_id and layout.message_rows[anchor_id]
+    if anchor_row and not self.search_active then
+        local item = items[anchor_row]
+        local message = item.messages and item.messages[1] or item.message
+        local new_scroll = layout.offsets[anchor_row] + tail - area_h
+        if focus_id then
+            local previous, following = items[anchor_row - 1], items[anchor_row + 1]
+            if previous and previous.unread_divider then
+                new_scroll = new_scroll + heights[anchor_row - 1] + 6
             end
-            if matched then
-                local new_scroll = height_from_bottom - area_h
-                if focus_id then
-                    local previous = items[i - 1]
-                    if previous and previous.unread_divider then
-                        new_scroll = new_scroll + heights[i - 1] + 6
-                    end
-                    local following = items[i + 1]
-                    if (previous and previous.unread_divider) or (following and following.unread_divider) then
-                        self.unread_sweep = {chat_id = chat.id, id = unread_id, at = now}
-                    end
-                    self.message_cursor_id = messages[1].id
-                    self.display_cursor_id = self.message_cursor_id
-                    if history_state.read_jump_landing_pending then
-                        self.read_jump_landing = {chat_id = chat.id, topic = topic, id = messages[1].id, at = now}
-                        history_state.read_jump_landing_pending = nil
-                    end
-                    history_state.initial_focus_id = nil
-                else
-                    new_scroll = new_scroll + previous_position.y - area_y
-                    self.model.scroll = self.model.scroll + new_scroll - previous_scroll
-                end
-                if focus_id then self.model.scroll = new_scroll end
-                self.model.scroll = math.max(0, math.min(self.model.max_scroll, self.model.scroll))
-                self.smooth_scroll = math.max(0, math.min(self.model.max_scroll, new_scroll))
-                break
+            if (previous and previous.unread_divider) or (following and following.unread_divider) then
+                self.unread_sweep = {chat_id = chat.id, id = unread_id, at = now}
             end
+            self.message_cursor_id = message.id
+            self.display_cursor_id = message.id
+            if history_state.read_jump_landing_pending then
+                self.read_jump_landing = {chat_id = chat.id, topic = topic, id = message.id, at = now}
+                history_state.read_jump_landing_pending = nil
+            end
+            history_state.initial_focus_id = nil
+            self.model.scroll = new_scroll
+        else
+            new_scroll = new_scroll + previous_position.y - area_y
+            self.model.scroll = self.model.scroll + new_scroll - previous_scroll
         end
+        self.model.scroll = math.max(0, math.min(self.model.max_scroll, self.model.scroll))
+        self.smooth_scroll = math.max(0, math.min(self.model.max_scroll, new_scroll))
     end
     if history_state then history_state.keep_position_id = nil end
 
@@ -3028,6 +3035,23 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
         y = y - tail
         draw_sponsor(ad, text, y, tail, self.sponsor_focus and not self.sponsor_inline)
     end
+    local message_bottom = y
+    setmetatable(self.nav_pos, {__index = function(positions, id)
+        local row = layout.message_rows[id]
+        if not row then return end
+        local position = {y = message_bottom - layout.offsets[row], h = heights[row]}
+        positions[id] = position
+        return position
+    end})
+    local low, high = 1, #items
+    while low <= high do
+        local mid = math.floor((low + high) / 2)
+        if message_bottom - layout.offsets[mid] <= area_y + area_h then
+            low = mid + 1
+        else
+            high = mid - 1
+        end
+    end
     local viewed = {}
     local deleted = self.delete_effect
     local settle = deleted and not deleted.thread and self:delete_effect_in_view(deleted)
@@ -3038,22 +3062,22 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
     self.media_hits = {}
     self.profile_hits = {}
     self.hashtag_hits = {}
-    self.comment_hits, self.nav_albums = {}, {}
-    for i = #items, 1, -1 do
+    self.comment_hits, self.nav_albums = {}, layout.album_members
+    local oldest_drawn = high
+    for i = high, 1, -1 do
+        oldest_drawn = i
         local item = items[i]
+        y = message_bottom - layout.offsets[i]
         if item.channel_sponsor then
             local height = heights[i]
             if height > 0 then
-                y = y - height
                 local card = item.channel_sponsor
-                self.sponsor_rows[#self.sponsor_rows + 1] = {id = card.message_id, y = y, h = height}
                 if y <= area_y + area_h and y + height >= area_y then
                     draw_sponsor(card, sponsored_text(card), y, height, self.sponsor_inline == card.message_id)
                 end
             end
         elseif item.unread_divider then
             local height = heights[i]
-            y = y - height - 6
             if y + height >= area_y and y <= area_y + area_h then
                 local label = "Unread messages"
                 local center = area_x + area_w / 2
@@ -3086,7 +3110,6 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
             end
         elseif item.date_label then
             local date_height = 28
-            y = y - date_height - 6
             if y + date_height >= area_y and y <= area_y + area_h then
                 local label_w = f.tiny:getWidth(item.date_label) + 22
                 local label_x = area_x + (area_w - label_w) / 2
@@ -3096,7 +3119,6 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
             if y < area_y - 100 then break end
         elseif item.action_label then
             local action_height = 24
-            y = y - action_height - 6
             if y + action_height >= area_y and y <= area_y + area_h then
                 local label_w = math.min(area_w - 20, f.tiny:getWidth(item.action_label) + 22)
                 local label_x = area_x + (area_w - label_w) / 2
@@ -3106,13 +3128,7 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
             if y < area_y - 100 then break end
         else
         local height = heights[i] or 60
-        y = y - height - 6
         local nav_msg = item.messages and item.messages[1] or item.message
-        if nav_msg then
-            self.nav_messages[#self.nav_messages + 1] = nav_msg
-            self.nav_pos[nav_msg.id] = {y = y, h = height}
-            for _, member in ipairs(item.messages or {}) do self.nav_albums[member.id] = item.messages end
-        end
         if y + height >= area_y and y <= area_y + area_h then
             local visible_height = math.min(y + height, area_y + area_h) - math.max(y, area_y)
             local active_row = report_visible and visible_height >= math.min(height, area_h) * 0.5
@@ -3187,6 +3203,12 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
         if y < area_y - 100 then break end
         end
     end
+    for index = #layout.sponsor_rows, 1, -1 do
+        local row = layout.sponsor_rows[index]
+        if row < oldest_drawn then break end
+        self.sponsor_rows[#self.sponsor_rows + 1] = {id = items[row].channel_sponsor.message_id,
+            y = message_bottom - layout.offsets[row], h = heights[row]}
+    end
     love.graphics.setScissor()
     if #viewed > 0 then
         self.tg:mark_chat_viewed(chat.id, viewed)
@@ -3196,12 +3218,23 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
             self.tg:remember_reading_position(chat.id, cursor_visible and self.message_cursor_id or viewed[#viewed].id)
         end
     end
-    local ordered = {}
-    for index = #self.nav_messages, 1, -1 do
-        ordered[#ordered + 1] = self.nav_messages[index]
+    local navigation = self.conversation_navigation
+    if not navigation or navigation.layout ~= layout or navigation.oldest ~= oldest_drawn then
+        local first, last = 1, #layout.navigation
+        while first <= last do
+            local mid = math.floor((first + last) / 2)
+            if layout.message_rows[layout.navigation[mid].id] < oldest_drawn then first = mid + 1
+            else last = mid - 1 end
+        end
+        local ordered = {}
+        for index = first, #layout.navigation do ordered[#ordered + 1] = layout.navigation[index] end
+        navigation = {layout = layout, oldest = oldest_drawn, messages = ordered}
+        self.conversation_navigation = navigation
     end
+    local ordered = navigation.messages
     self.nav_messages = ordered
-    if self.message_cursor_id and not self.nav_pos[self.message_cursor_id] then
+    local cursor_row = self.message_cursor_id and layout.message_rows[self.message_cursor_id]
+    if self.message_cursor_id and (not cursor_row or cursor_row < oldest_drawn) then
         self.message_cursor_id = nil
         self.display_cursor_id = nil
     end

@@ -2110,3 +2110,30 @@ do
     end
 end
 print("Saved Messages forwarding, linked checkbox options, Saved Messages edit restriction, and confirmed deletion passed")
+
+do
+    local settings = require("src.shared.system.media_settings")
+    local inline = settings.get("inline_animation")
+    local thumbnail, frame = {}, {}
+    local calls = {}
+    local view = setmetatable({tg = {
+        photos = {},
+        stickers = {[72] = {image = thumbnail, frames = {thumbnail, frame}}},
+        media_thumbnail = function() return thumbnail end,
+        ensure_sticker = function(_, _, _, background) calls.download = background end,
+        ensure_animated_sticker = function(_, _, manual) calls.play = true; calls.manual = manual end,
+        animation_frame = function() return frame end,
+    }}, {__index = screen})
+    local sticker = {kind = "sticker", value = {sticker = {id = 72}, format = {["@type"] = "stickerFormatTgs"}}}
+    settings.set("inline_animation", true, false)
+    assert(view:picker_item_image(sticker, false, false) == thumbnail and not calls.play)
+    assert(view:picker_item_image(sticker, false, true) == frame and calls.play and not calls.manual and calls.download)
+    calls = {}
+    local still = {kind = "sticker", value = {sticker = {id = 72}, format = {["@type"] = "stickerFormatWebp"}}}
+    assert(view:picker_item_image(still, false, true) == thumbnail and not calls.play)
+    settings.set("inline_animation", false, false)
+    assert(view:picker_item_image(sticker, false, true) == thumbnail and not calls.play)
+    assert(view:picker_item_image(sticker, true) == frame and calls.manual and not calls.download)
+    settings.set("inline_animation", inline, false)
+end
+print("Focused animated stickers loop in the picker and explicit previews work with inline motion off")

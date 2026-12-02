@@ -1,8 +1,24 @@
 local preferences = require("src.shared.system.media_settings")
+local DirectVideo = require("src.shared.api.direct_video")
 local ANIMATION_BYTES = 16 * 1024 * 1024
 local VIDEO_THUMBNAIL_BYTES = 256 * 1024
 local VIDEO_BYTES = 256 * 1024 * 1024
 local VIDEO_LIMIT_ERROR = "The video download exceeds the 256 MB temporary storage limit."
+
+local function playback_log(message)
+    if os.getenv("SPGRAM_DIRECT_VIDEO") then print(message) end
+    local path = os.getenv("SPGRAM_VIDEO_LOG")
+    if not path then return end
+    local log = io.open(path, "a")
+    if log and (log:seek("end") or 0) >= 128 * 1024 then
+        log:close()
+        log = io.open(path, "w")
+    end
+    if log then
+        log:write(os.date("%Y-%m-%d %H:%M:%S"), " ", message, "\n")
+        log:close()
+    end
+end
 local video_extensions = {
     mp4 = true, m4v = true, mov = true, mkv = true, webm = true, avi = true,
     mpg = true, mpeg = true, m2v = true, ts = true, mts = true, m2ts = true, vob = true,
@@ -204,6 +220,7 @@ return function(telegram)
             duration = math.max(0, tonumber(media.duration) or 0),
             total_bytes = file_size(file),
             autoplay = true, status = "downloading",
+            opened_at = love.timer.getTime(),
         }
         storage[file.id], self.active_video = entry, entry
         local retired = self.retired_video
@@ -231,6 +248,10 @@ return function(telegram)
         self.active_video = nil
         self.now_playing = nil
         if entry.storage then entry.storage[entry.file_id] = nil end
+        if entry.direct then
+            playback_log(string.format("Video direct playback: %d frames shown, %d late frames skipped",
+                entry.direct.presented, entry.direct.dropped))
+        end
         if entry.video then
             entry.video:pause()
             entry.video:release()
@@ -302,6 +323,24 @@ return function(telegram)
             entry.status, entry.decode_error = "error", "Video is missing or exceeds the playback limit."
             return
         end
+        entry.download_ready_at = entry.download_ready_at or love.timer.getTime()
+        local runtime = os.getenv("SPGRAM_DIRECT_VIDEO")
+        if runtime and entry.kind ~= "gif" and not entry.direct_tried and preferences.get("direct_video")
+            and preferences.memory_preset() ~= "Low memory" then
+            entry.direct_tried = true
+            local ready, player = pcall(function()
+                if not self.direct_video_worker or not DirectVideo.worker_running(self.direct_video_worker) then
+                    DirectVideo.stop_worker(self.direct_video_worker)
+                    self.direct_video_worker = DirectVideo.worker(runtime)
+                end
+                return DirectVideo.new(self.direct_video_worker, path)
+            end)
+            if ready and player then
+                entry.video, entry.direct, entry.status = player, player, "starting"
+                if entry.autoplay then player:play() end
+                return
+            end
+        end
         self:ensure_media_decoder()
         self.video_sequence = (self.video_sequence or 0) + 1
         entry.name = "spgram-video-" .. tostring(self.video_sequence) .. ".ogv"
@@ -311,6 +350,31 @@ return function(telegram)
         self.video_conversion = entry
         self:submit_media_job({type = "convert_video", path = path, name = entry.name, animation = entry.kind == "gif",
             output = output}, true)
+    end
+
+    function telegram:poll_direct_video(now)
+        local entry = self.active_video
+        local player = entry and entry.direct
+        if not player then return end
+        local ok, active = pcall(player.poll, player, now)
+        if not ok or not active then
+            local format = player.format and (" (" .. player.format .. ")") or ""
+            local failure = player.failure or "stalled or failed"
+            entry.fallback_position = (player.have_frame or player.image) and player:tell() or nil
+            playback_log(string.format("Direct video%s at %.2fs (%d frames shown, %d dropped): %s. Switching to conversion.",
+                format, entry.fallback_position or 0, player.presented or 0, player.dropped or 0, failure))
+            player:release()
+            entry.video, entry.direct, entry.status = nil, nil, "downloading"
+            self:load_video(entry.file_id, entry.source_path)
+            return
+        end
+        if player.duration and player.duration > 0 then entry.duration = player.duration end
+        if player.image then entry.status = "ready" end
+    end
+
+    function telegram:stop_direct_video_worker()
+        DirectVideo.stop_worker(self.direct_video_worker)
+        self.direct_video_worker = nil
     end
 
     function telegram:poll_video_progress(now)
@@ -362,7 +426,11 @@ return function(telegram)
             local ok, video = pcall(love.graphics.newVideo, result.name, {audio = entry.kind ~= "gif"})
             if ok then
                 entry.video, entry.status = video, "ready"
-                if entry.autoplay then video:play() end
+                if entry.fallback_position and entry.fallback_position > 0 and entry.duration > 0 then
+                    entry.seek_target = math.min(entry.fallback_position, math.max(0, entry.duration - 0.35))
+                    entry.seek_at = love.timer.getTime()
+                elseif entry.autoplay then video:play() end
+                entry.fallback_position = nil
                 return
             end
         end
@@ -492,8 +560,20 @@ return function(telegram)
 
     function telegram:video_image(message)
         local kind, _, entry = self:media_file_for_message(message)
-        local video = (kind == "video" or kind == "video_note") and entry and entry.video
-        if video then return video, video:getWidth(), video:getHeight() end
+        if (kind ~= "video" and kind ~= "video_note") or not entry then return end
+        local video = entry.video
+        if entry.direct then video = entry.direct.image end
+        if video then
+            if not entry.first_frame_logged and entry.opened_at then
+                entry.first_frame_logged = true
+                local now = love.timer.getTime()
+                local backend = entry.direct and (entry.direct.format and "direct: " .. entry.direct.format or "direct") or "conversion"
+                playback_log(string.format("Video first frame (%s): tap %.3fs, after download %.3fs",
+                    backend, now - entry.opened_at,
+                    now - (entry.download_ready_at or entry.opened_at)))
+            end
+            return video, video:getWidth(), video:getHeight()
+        end
     end
 
     telegram.video_note_image = telegram.video_image
