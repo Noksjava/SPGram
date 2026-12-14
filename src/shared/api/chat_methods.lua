@@ -255,18 +255,98 @@ return function(telegram)
         return false
     end
 
+    function telegram:chat_member_status(chat)
+        local kind = chat and chat.type or {}
+        local statuses = self.send_group_status or {}
+        if kind["@type"] == "chatTypeSupergroup" then
+            return (statuses.supergroup or {})[kind.supergroup_id]
+        elseif kind["@type"] == "chatTypeBasicGroup" then
+            return (statuses.basicGroup or {})[kind.basic_group_id]
+        end
+    end
+
+    function telegram:can_moderate_chat(chat)
+        local status = self:chat_member_status(chat)
+        if not status then return false end
+        return (status["@type"] == "chatMemberStatusCreator" and status.is_member ~= false)
+            or (status["@type"] == "chatMemberStatusAdministrator"
+                and (chat.type["@type"] == "chatTypeBasicGroup"
+                    or (status.rights and status.rights.can_restrict_members == true)))
+    end
+
+    function telegram:moderation_actions(chat, member)
+        local sender = member and member.member_id
+        if not self:can_moderate_chat(chat) or not sender or sender["@type"] ~= "messageSenderUser"
+            or not self.me or not sender.user_id or sender.user_id == self.me.id then return {} end
+        local status = member.status or {}
+        local role = status["@type"]
+        local basic = chat.type["@type"] == "chatTypeBasicGroup"
+        if role == "chatMemberStatusBanned" then return basic and {} or {"unban"} end
+        if role ~= "chatMemberStatusMember" and role ~= "chatMemberStatusRestricted" then return {} end
+        if basic then return {"remove"} end
+        if chat.type.is_channel or (role == "chatMemberStatusRestricted" and not status.is_member) then
+            return {"ban"}
+        end
+        if role == "chatMemberStatusRestricted" then return {"lift", "ban"} end
+        return chat.permissions and {"mute_hour", "ban"} or {"ban"}
+    end
+
+    function telegram:request_moderation(request, callback)
+        self.moderation_sequence = (self.moderation_sequence or 0) + 1
+        local token = "moderation:" .. self.moderation_sequence
+        self.moderation_request = {token = token, callback = callback}
+        if self:send(request, token) then return true end
+        self.moderation_request = nil
+        return false
+    end
+
+    function telegram:handle_moderation_response(response, extra)
+        if not extra:match("^moderation:%d+$") then return false end
+        local pending = self.moderation_request
+        if pending and pending.token == extra then
+            self.moderation_request = nil
+            pending.callback(response)
+        end
+        return true
+    end
+
+    function telegram:apply_moderation(chat_id, member, action)
+        local chat = self:history_chat(chat_id)
+        local allowed
+        for _, option in ipairs(self:moderation_actions(chat, member)) do
+            if option == action then allowed = true; break end
+        end
+        if not allowed then
+            self.action_error, self.action_status = "Moderation is no longer available.", ""
+            return false
+        end
+        local statuses = {ban = "chatMemberStatusBanned", unban = "chatMemberStatusLeft",
+            remove = "chatMemberStatusLeft", lift = "chatMemberStatusMember", mute_hour = "chatMemberStatusRestricted"}
+        local status = {["@type"] = statuses[action]}
+        if action == "ban" then
+            status.banned_until_date = 0
+        elseif action == "lift" then
+            status.member_until_date = 0
+        elseif action == "mute_hour" then
+            local permissions = {["@type"] = "chatPermissions"}
+            for name, value in pairs(chat.permissions) do
+                if type(value) == "boolean" then
+                    permissions[name] = value and not name:match("^can_send_") and name ~= "can_add_link_previews"
+                end
+            end
+            status.permissions, status.is_member, status.restricted_until_date = permissions, true, os.time() + 3600
+        end
+        return self:send({["@type"] = "setChatMemberStatus", chat_id = chat_id,
+            member_id = member.member_id, status = status}, "moderation_apply") ~= nil
+    end
+
     function telegram:chat_send_capabilities(chat)
         if not chat or (chat.block_list and chat.block_list["@type"] == "blockListMain") then return false, false end
         local kind = chat.type or {}
         local topic = self.forum and self.forum.chat_id == chat.id and self.forum.active
         if topic and topic.info.is_closed then return false, false end
-        local statuses = self.send_group_status or {}
-        local status
-        if kind["@type"] == "chatTypeSupergroup" then
-            status = (statuses.supergroup or {})[kind.supergroup_id]
-        elseif kind["@type"] == "chatTypeBasicGroup" then
-            status = (statuses.basicGroup or {})[kind.basic_group_id]
-        elseif kind["@type"] == "chatTypePrivate" or kind["@type"] == "chatTypeSecret" then
+        local status = self:chat_member_status(chat)
+        if kind["@type"] == "chatTypePrivate" or kind["@type"] == "chatTypeSecret" then
             local user = self.users and self.users[kind.user_id]
             local deleted = user and user.type and user.type["@type"] == "userTypeDeleted"
             local blocked = self.send_user_access and self.send_user_access[kind.user_id] == false
@@ -617,11 +697,11 @@ return function(telegram)
     }, "loadArchiveChats")
     end
 
-    function telegram:search_chats(query)
+    function telegram:search_chats(query, preview)
         query = tostring(query or "")
         self.chat_search_generation = (self.chat_search_generation or 0) + 1
         self.chat_search_query = query
-        self.search_chat_results = {}
+        self.search_chat_results = preview or {}
         self.chat_search_error = nil
         if query == "" then return end
         self:send({
@@ -707,10 +787,14 @@ return function(telegram)
         if not generation or generation ~= self.public_search_generation then return end
         self.public_search_user_pending = false
         self.public_search_result_ids = self.public_search_result_ids or {}
-        if not self.public_search_result_ids[chat.id] then
-            self.public_search_result_ids[chat.id] = true
-            self.public_search_results[#self.public_search_results + 1] = chat
+        if self.public_search_result_ids[chat.id] then
+            for index, result in ipairs(self.public_search_results) do
+                if result.id == chat.id then table.remove(self.public_search_results, index); break end
+            end
         end
+        self.public_search_result_ids[chat.id] = true
+        table.insert(self.public_search_results, 1, chat)
+        self.public_search_results = {unpack(self.public_search_results)}
     end
 
     function telegram:handle_search_chats(response)
@@ -742,44 +826,148 @@ return function(telegram)
         self.search_chat_results[#self.search_chat_results + 1] = chat
     end
 
-    function telegram:search_chat_messages(chat_id, query)
-        if not chat_id then return end
-        query = tostring(query or "")
-        self.dialog_search_generation = self.dialog_search_generation or {}
-        self.dialog_search_generation[chat_id] = (self.dialog_search_generation[chat_id] or 0) + 1
-        self.dialog_search_query = self.dialog_search_query or {}
-        self.dialog_search_results = self.dialog_search_results or {}
-        self.dialog_search_error = nil
-        self.dialog_search_query[chat_id] = query
-        if query == "" then
-            self.dialog_search_results[chat_id] = nil
-            return
+    function telegram:clear_message_search()
+        local search = self.message_search
+        if search and search.chat_id then
+            self.dialog_search_query[search.chat_id] = nil
+            self.dialog_search_results[search.chat_id] = nil
         end
-        self.dialog_search_results[chat_id] = false
-        self:send({
-            ["@type"] = "searchChatMessages",
-            chat_id = chat_id,
-            query = query,
-            sender_id = json.null,
-            from_message_id = 0,
-            offset = 0,
-            limit = 50,
-            filter = {["@type"] = "searchMessagesFilterEmpty"},
-            topic_id = self:forum_message_scope(chat_id),
-        }, "dialog_search:" .. tostring(chat_id) .. ":" .. tostring(self.dialog_search_generation[chat_id]))
+        self.message_search, self.search_result_target = nil, nil
     end
 
-    function telegram:handle_dialog_search(response)
-        local chat_id, generation = tostring(response["@extra"] or ""):match("^dialog_search:(%-?%d+):(%d+)$")
-        chat_id, generation = tonumber(chat_id), tonumber(generation)
-        if not chat_id or not generation or generation ~= (self.dialog_search_generation[chat_id] or 0) then
-            return
+    function telegram:search_chat_messages(chat_id, query, options)
+        options = options or {}
+        if not chat_id and not options.global then return end
+        self:clear_message_search()
+        query = tostring(query or ""):match("^%s*(.-)%s*$")
+        local search = {chat_id = chat_id, query = query, options = options, results = {}, seen = {}}
+        search.cursor = chat_id and 0 or ""
+        self.message_search = search
+        if chat_id then
+            self.dialog_search_query = self.dialog_search_query or {}
+            self.dialog_search_results = self.dialog_search_results or {}
+            self.dialog_search_query[chat_id], self.dialog_search_results[chat_id] = query, search.results
         end
-        local messages = response.messages or {}
-        table.sort(messages, function(a, b)
-            return (a.id or 0) < (b.id or 0)
-        end)
-        self.dialog_search_results[chat_id] = messages
+        if query ~= "" or options.filter or options.sender then self:load_message_search_page(search) end
+        return search
+    end
+
+    function telegram:load_message_search_page(search)
+        if search ~= self.message_search or search.token or search.complete
+            or (search.query == "" and not search.options.filter and not search.options.sender) then return false end
+        local options, chat_id = search.options, search.chat_id
+        local filter = options.filter and {["@type"] = options.filter} or json.null
+        local request = {query = search.query, limit = 24, filter = filter}
+        if chat_id then
+            request["@type"], request.chat_id = "searchChatMessages", chat_id
+            request.from_message_id, request.offset = search.cursor, 0
+            request.sender_id = options.sender and {["@type"] = "messageSenderUser", user_id = options.sender} or json.null
+            request.topic_id = not options.all_topics and self:forum_message_scope(chat_id) or nil
+        else
+            request["@type"], request.offset = "searchMessages", search.cursor
+            request.min_date, request.max_date = options.min_date or 0, options.max_date or 0
+        end
+        self.message_search_sequence = (self.message_search_sequence or 0) + 1
+        local token = "message_search:" .. self.message_search_sequence
+        search.error = nil
+        search.token = self:send(request, token)
+        search.deadline = love.timer.getTime() + 12
+        if not search.token then search.error = "Could not search" end
+        return search.token ~= nil
+    end
+
+    function telegram:handle_message_search(response, extra)
+        if not extra:match("^message_search:%d+$") then return false end
+        local search = self.message_search
+        if not search or search.token ~= extra then return true end
+        search.token, search.deadline = nil, nil
+        local kind = response["@type"]
+        if kind ~= "foundChatMessages" and kind ~= "foundMessages" and kind ~= "messages" then
+            search.error = "Could not search"
+            return true
+        end
+        for _, message in ipairs(response.messages or {}) do
+            if message.id and message.chat_id and (not search.chat_id or message.chat_id == search.chat_id) then
+                local key = string.format("%.0f:%.0f", message.chat_id, message.id)
+                if not search.seen[key] then
+                    search.seen[key] = true
+                    search.results[#search.results + 1] = message
+                end
+            end
+        end
+        local cursor = search.chat_id and (response.next_from_message_id or 0) or (response.next_offset or "")
+        search.complete = cursor == 0 or cursor == "" or cursor == search.cursor
+        search.cursor = cursor
+        return true
+    end
+
+    function telegram:open_message_search_result(message)
+        local chat_id = message.chat_id
+        local topic_id = message.topic_id and message.topic_id.forum_topic_id
+        local search = self.message_search
+        if not topic_id and search and search.chat_id == chat_id and not search.options.all_topics then
+            local scope = self:forum_message_scope(chat_id)
+            topic_id = scope and scope.forum_topic_id
+        end
+        self.message_search_sequence = (self.message_search_sequence or 0) + 1
+        local token = "search_result:" .. self.message_search_sequence
+        local target = {chat_id = chat_id, id = message.id, topic_id = topic_id, token = token,
+            deadline = love.timer.getTime() + 12}
+        self.search_result_target = target
+        local request
+        if topic_id then
+            request = {["@type"] = "getForumTopicHistory", chat_id = chat_id, forum_topic_id = topic_id,
+                from_message_id = message.id, offset = -8, limit = 24}
+            local forum = self.forum
+            target.topic = forum and forum.chat_id == chat_id and forum.by_id[topic_id]
+            if not target.topic then
+                self:send({["@type"] = "getForumTopic", chat_id = chat_id, forum_topic_id = topic_id}, token .. ":topic")
+            end
+        else
+            request = {["@type"] = "getChatHistory", chat_id = chat_id, from_message_id = message.id,
+                offset = -8, limit = 24, only_local = false}
+        end
+        if not self:send(request, token) then target.error = "Could not load this message" end
+        return target
+    end
+
+    function telegram:find_search_date(chat_id, date)
+        self.message_search_sequence = (self.message_search_sequence or 0) + 1
+        local token = "search_result:" .. self.message_search_sequence .. ":date"
+        local target = {chat_id = chat_id, token = token, deadline = love.timer.getTime() + 12}
+        self.search_result_target = target
+        if not self:send({["@type"] = "getChatMessageByDate", chat_id = chat_id, date = date}, token) then
+            target.error = "Could not look up that date"
+        end
+        return target
+    end
+
+    function telegram:handle_message_search_result(response, extra)
+        if not extra:match("^search_result:%d+") then return false end
+        local target = self.search_result_target
+        if not target then return true end
+        if extra == target.token and extra:match(":date$") then
+            if response["@type"] == "message" and response.chat_id == target.chat_id and response.id then
+                target.date_message = response
+            else
+                target.error = "No message found on or before that date"
+            end
+        elseif extra == target.token .. ":topic" then
+            if response["@type"] == "forumTopic" and response.info and response.info.forum_topic_id == target.topic_id then
+                target.topic = response
+            else
+                target.error = "Could not open this topic"
+            end
+        elseif extra == target.token then
+            for _, message in ipairs(response.messages or {}) do
+                if message.id == target.id and message.chat_id == target.chat_id then
+                    target.page = response.messages
+                    return true
+                end
+            end
+            target.error = "This message is unavailable"
+        end
+        return true
     end
 
     function telegram:chat_is_pinned(chat, list)

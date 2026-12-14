@@ -896,6 +896,54 @@ return function(telegram)
         }, "view:" .. tostring(chat_id) .. ":" .. tostring(ids[#ids]))
     end
 
+    local function read_through(peer)
+        local last = peer.last_message
+        if (peer.unread_count or 0) > 0 and last and (last.id or 0) > 0 and not last.sending_state then
+            return last.id
+        end
+    end
+
+    function telegram:can_mark_chat_read(chat, topic)
+        return read_through(topic or chat) ~= nil
+            or (not topic and (chat.unread_count or 0) == 0 and chat.is_marked_as_unread == true)
+    end
+
+    function telegram:mark_chat_read(chat_id, topic)
+        local chat = self:history_chat(chat_id)
+        if not chat or not self:can_mark_chat_read(chat, topic) then return false end
+        local topic_id = topic and topic.info.forum_topic_id or 0
+        local through = read_through(topic or chat) or 0
+        local request
+        if through > 0 then
+            request = {["@type"] = "viewMessages", chat_id = chat_id, message_ids = {through}, force_read = true,
+                source = {["@type"] = topic and "messageSourceForumTopicHistory" or "messageSourceOther"}}
+        else
+            request = {["@type"] = "toggleChatIsMarkedAsUnread", chat_id = chat_id, is_marked_as_unread = false}
+        end
+        local extra = string.format("mark_chat_read:%.0f:%.0f:%d", chat_id, through, topic_id)
+        if not self:send(request, extra) then return false end
+        self.action_error, self.action_status = "", "Marking as read…"
+        return true
+    end
+
+    function telegram:handle_mark_chat_read(response, extra)
+        local chat_id, through, topic_id = extra:match("^mark_chat_read:(%-?%d+):(%d+):(%d+)$")
+        if not chat_id then return false end
+        if response["@type"] == "ok" then
+            local id = tonumber(chat_id)
+            local state = self.history_state[id]
+            local scope = self:forum_message_scope(id)
+            if state and (scope and scope.forum_topic_id or 0) == tonumber(topic_id)
+                and state.unread_divider_id and state.unread_divider_id <= tonumber(through) then
+                state.unread_divider_id, state.unread_sweep_pending = nil, nil
+            end
+            self.action_error, self.action_status = "", "Marked as read"
+        else
+            self.action_error, self.action_status = "Could not mark as read.", ""
+        end
+        return true
+    end
+
     function telegram:send_typing(chat_id)
         if not chat_id then return end
         local now = love.timer.getTime()

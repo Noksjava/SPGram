@@ -123,6 +123,7 @@ return function(screen)
             local kind = comment_media(self.tg, message)
             if kind then items[#items + 1] = {label = "Open media", action = "comment_media", media = kind} end
             items[#items + 1] = {label = "React", action = "comment_react"}
+            self:add_member_moderation_option(items, message)
         end
         local row = thread.rows and thread.rows[message.id]
         self.context_menu = {comment_thread = thread, message = message, items = items, index = 1,

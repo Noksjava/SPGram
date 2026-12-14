@@ -93,7 +93,6 @@ function telegram.new()
     self.public_search_user_pending = false
     self.public_search_pending = false
     self.public_search_error = nil
-    self.dialog_search_generation = {}
     self.dialog_search_query = {}
     self.dialog_search_results = {}
     self.chat_filters = {}
@@ -290,6 +289,8 @@ function telegram:shutdown()
 end
 
 function telegram:reset_account_state()
+    self.message_search, self.search_result_target = nil, nil
+    self.moderation_request = nil
     self.comments_thread = nil
     self:save_reading_positions()
     self:stop_wifi_power()
@@ -364,7 +365,6 @@ function telegram:reset_account_state()
     self.public_search_user_pending = false
     self.public_search_pending = false
     self.public_search_error = nil
-    self.dialog_search_generation = {}
     self.dialog_search_query = {}
     self.dialog_search_results = {}
     self.chat_filters = {}
@@ -601,6 +601,10 @@ function telegram:update(dt)
     self:poll_network(now, os.time())
     self:poll_wifi_power()
     self:check_history_timeout(now)
+    local search = self.message_search
+    if search and search.token and now >= search.deadline then
+        search.token, search.deadline, search.error = nil, nil, "Search timed out"
+    end
     self:check_forum_topics(now)
     local receipts = self.message_receipt_lookup
     if receipts and receipts.deadline and now >= receipts.deadline then
@@ -676,6 +680,17 @@ function telegram:handle(object)
     end
 
     local extra = tostring(object["@extra"] or "")
+    if self:handle_message_search(object, extra) or self:handle_message_search_result(object, extra) then return end
+    if self:handle_moderation_response(object, extra) then return end
+    if extra == "moderation_apply" then
+        if kind == "ok" then
+            self.action_error, self.action_status = "", "Member updated"
+        else
+            self.action_error, self.action_status = "Could not update this member.", ""
+        end
+        return
+    end
+    if self:handle_mark_chat_read(object, extra) then return end
     if self:handle_message_receipts(kind, extra, object) then return end
     if self:handle_profile_user(kind, extra, object) then return end
     if extra:match("^profile_message:") then
@@ -802,6 +817,9 @@ function telegram:handle(object)
     elseif kind == "updateChatReadOutbox" then
         local chat = self.chats_by_id[object.chat_id] or self.archive_chats_by_id[object.chat_id]
         if chat then chat.last_read_outbox_message_id = object.last_read_outbox_message_id end
+    elseif kind == "updateChatIsMarkedAsUnread" then
+        local chat = self:history_chat(object.chat_id)
+        if chat then chat.is_marked_as_unread = object.is_marked_as_unread end
     elseif kind == "updateNewMessage" then
         self:receive_thread_message(object.message)
         self:handle_new_message(object.message)
@@ -907,8 +925,6 @@ function telegram:handle(object)
         elseif extra:match("^forward:") then
             self.action_error = ""
             self.action_status = "Messages forwarded"
-        elseif extra:match("^dialog_search:") then
-            self:handle_dialog_search(object)
         else
             self:handle_history(object)
         end
@@ -1118,12 +1134,6 @@ function telegram:handle(object)
                 if message ~= "USERNAME_NOT_OCCUPIED" and message ~= "USERNAME_INVALID" then
                     self.public_search_error = message
                 end
-            end
-        elseif extra:match("^dialog_search:") then
-            local chat_id = tonumber(extra:match("^dialog_search:(%-?%d+):"))
-            if chat_id and self.dialog_search_generation[chat_id] then
-                self.dialog_search_results[chat_id] = {}
-                self.dialog_search_error = message
             end
         elseif extra:match("^delete:") or extra:match("^edit:") then
             self.action_error = message

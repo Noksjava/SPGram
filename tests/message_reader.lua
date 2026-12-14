@@ -566,6 +566,7 @@ assert(typed.mode == "emoji" and pick("😀").text == "😀")
 control("emoji")
 assert(typed.mode == "text")
 for _, key in ipairs(typed.controls) do assert(key.action ~= "stickers") end
+assert(control("files") == nil and typed.visible)
 assert(control("enter").kind == "enter")
 do
     local kit = require("src.shared.ui.ui_kit")

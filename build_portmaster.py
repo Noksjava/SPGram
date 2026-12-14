@@ -32,6 +32,7 @@ ROOT_FILES = {
     "src/shared/api/network_recovery.lua", "src/shared/api/wifi_power.lua", "threads/wifi_power.lua",
     "intro/spgram-intro.ogv", "src/shared/ui/startup_intro.lua", "src/shared/ui/pixel_effects.lua",
     "src/shared/api/direct_video.lua", "threads/direct_video.lua",
+    "src/features/chat/ui/chat_screen_search.lua",
 }
 
 

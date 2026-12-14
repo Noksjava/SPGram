@@ -138,6 +138,210 @@ local later_items = require("src.features.chat.ui.chat_screen_helpers").conversa
 assert(#later_items == 2 and not later_items[2].unread_divider)
 print("20-message channel: opened at #4, browsed all 20 in order, preserved focus across short pages")
 
+do
+    local view = fixture("Mark as read", "chatTypeSupergroup", 3, 17)
+    local tg, screen, id = view.tg, view.screen, view.chat_id
+    local chat = tg:history_chat(id)
+    local function option(in_conversation)
+        for _, item in ipairs(screen:chat_context_menu_items(chat, in_conversation)) do
+            if item.action == "mark_chat_read" then return item end
+        end
+    end
+    local item = assert(option(false))
+    tg:close_chat()
+    tg.chats_by_id[id], tg.archive_chats_by_id[id] = nil, chat
+    local send = tg.send
+    tg.send = function(self, request, extra)
+        if request.force_read then
+            view.requests[#view.requests + 1] = {object = request, extra = extra}
+            return extra
+        end
+        return send(self, request, extra)
+    end
+    screen:activate_context_item({chat = chat}, item)
+    local request = view.requests[#view.requests]
+    assert(request.object["@type"] == "viewMessages" and request.object.force_read)
+    assert(request.object.chat_id == id and request.object.message_ids[1] == 20 * id_step)
+    assert(request.object.source["@type"] == "messageSourceOther" and chat.unread_count == 17)
+    tg:handle({["@type"] = "error", ["@extra"] = request.extra})
+    assert(chat.unread_count == 17 and tg.action_error ~= "")
+    tg:handle({["@type"] = "updateChatReadInbox", chat_id = id,
+        unread_count = 0, last_read_inbox_message_id = 20 * id_step})
+    assert(not option(false))
+    tg:handle({["@type"] = "updateChatIsMarkedAsUnread", chat_id = id, is_marked_as_unread = true})
+    screen:activate_context_item({chat = chat}, assert(option(false)))
+    assert(view.requests[#view.requests].object["@type"] == "toggleChatIsMarkedAsUnread")
+    local topic = {info = {forum_topic_id = 21}, unread_count = 4, last_message = view.history[10]}
+    tg.forum, tg.current_chat_id = {chat_id = id, active = topic}, id
+    tg.history_state[id] = {unread_divider_id = 7 * id_step}
+    screen:activate_context_item({chat = chat}, assert(option(true)))
+    request = view.requests[#view.requests]
+    assert(request.object.source["@type"] == "messageSourceForumTopicHistory")
+    assert(request.object.message_ids[1] == 10 * id_step)
+    tg:handle({["@type"] = "ok", ["@extra"] = request.extra})
+    assert(not tg.history_state[id].unread_divider_id and tg.action_error == "")
+end
+print("Mark as read used the latest message in archived chats and open forum topics")
+
+do
+    local view = fixture("Moderation", "chatTypeSupergroup", 1, 0)
+    local tg, screen, id = view.tg, view.screen, view.chat_id
+    local chat = tg:history_chat(id)
+    chat.type.supergroup_id, chat.type.is_channel = 51, false
+    chat.permissions = {can_send_basic_messages = true, can_send_photos = true, can_pin_messages = false,
+        can_react_to_messages = true}
+    tg.me = {id = 10}
+    local rights = {can_restrict_members = true}
+    tg.send_group_status = {supergroup = {[51] = {["@type"] = "chatMemberStatusAdministrator", rights = rights}}}
+    local member = {["@type"] = "chatMember", member_id = {["@type"] = "messageSenderUser", user_id = 42},
+        status = {["@type"] = "chatMemberStatusMember"}}
+    local message = view.history[1]
+    message.sender_id = member.member_id
+    local items = {}
+    screen:add_member_moderation_option(items, message)
+    assert(#items == 1)
+    local parent = {x = 120, y = 90, comment_thread = {}}
+    screen:activate_context_item(parent, items[1])
+    local request = view.requests[#view.requests]
+    assert(request.object["@type"] == "getChatMember" and request.object.chat_id == id)
+    member["@extra"] = request.extra
+    tg:handle(member)
+    local menu = screen.context_menu
+    assert(menu.comment_thread == parent.comment_thread and menu.items[1].operation == "mute_hour")
+    screen:activate_context_item(menu, menu.items[1])
+    local confirm = screen.context_menu
+    assert(confirm.items[confirm.index].action == "context_back")
+    assert(view.requests[#view.requests] == request, "Opening confirmation must not change permissions")
+    rights.can_restrict_members = false
+    screen:activate_context_item(confirm, confirm.items[2])
+    assert(view.requests[#view.requests] == request, "Revoked permissions must prevent sending a moderation action")
+    rights.can_restrict_members = true
+    screen:activate_context_item(confirm, confirm.items[2])
+    local change = view.requests[#view.requests].object
+    assert(change["@type"] == "setChatMemberStatus" and change.status.is_member)
+    assert(change.status.restricted_until_date > os.time() + 3500)
+    assert(change.status.permissions.can_send_basic_messages == false and change.status.permissions.can_react_to_messages)
+    member.status = {["@type"] = "chatMemberStatusAdministrator"}
+    assert(#tg:moderation_actions(chat, member) == 0)
+    member.status = {["@type"] = "chatMemberStatusBanned"}
+    chat.type.is_channel = true
+    assert(tg:apply_moderation(id, member, "unban"))
+    assert(view.requests[#view.requests].object.status["@type"] == "chatMemberStatusLeft")
+    screen:activate_context_item(parent, {action = "moderation_find", chat_id = id, banned = true})
+    screen:keyboard_text("  Alice  ")
+    screen:keyboard_enter()
+    change = view.requests[#view.requests].object
+    assert(change["@type"] == "searchChatMembers" and change.query == "Alice"
+        and change.filter["@type"] == "chatMembersFilterBanned")
+end
+print("Moderation checked roles, required confirmation and isolated chat and target")
+
+do
+    local view = fixture("Search", "chatTypePrivate", 70, 0, nil, nil, 70)
+    local tg, screen, id = view.tg, view.screen, view.chat_id
+    view.answer(70, -15, 60, 70)
+    view.draw()
+    view.focus(70)
+    local original = tg.messages[id]
+    screen:start_search(false)
+    screen:set_search_query("old", true)
+    screen:submit_search()
+    local stale = view.requests[#view.requests].extra
+    screen:set_search_query("match", true)
+    screen:submit_search()
+    local search = tg.message_search
+    tg:handle({["@type"] = "error", ["@extra"] = stale, code = 500})
+    assert(search.token and not search.error)
+    local function page(first, last, next_id)
+        local rows = {}
+        for index = first, last, -1 do rows[#rows + 1] = view.history[index] end
+        tg:handle({["@type"] = "foundChatMessages", ["@extra"] = search.token, messages = rows,
+            next_from_message_id = next_id and next_id * id_step or 0})
+    end
+    page(70, 47, 47)
+    screen.search_result_index = 22
+    screen:message_search_keypressed("down")
+    assert(view.requests[#view.requests].object.from_message_id == 47 * id_step)
+    page(47, 24, 24)
+    assert(#search.results == 47 and screen.search_result_index == 23)
+    assert(tg:load_message_search_page(search))
+    tg:handle({["@type"] = "error", ["@extra"] = search.token, code = 500})
+    assert(search.error and #search.results == 47)
+    assert(tg:load_message_search_page(search))
+    page(24, 1)
+    assert(search.complete and #search.results == 70 and search.results[70].id == id_step)
+    screen:draw()
+    assert(#screen.search_result_hits > 0 and #screen.search_result_hits < #search.results)
+    screen.search_result_index = 60
+    screen:message_search_open_selected()
+    local target = tg.search_result_target
+    assert(target.id == 11 * id_step and view.requests[#view.requests].object.offset == -8)
+    tg:handle({["@type"] = "messages", ["@extra"] = target.token,
+        messages = {view.history[12], view.history[11], view.history[10]}})
+    screen:update_message_search()
+    assert(screen.search_context and not screen.search_active)
+    view.draw()
+    view.focus(11)
+    assert(not view.seen[11 * id_step], "Opening a search result must not mark the backlog read")
+    screen:keypressed("escape")
+    assert(screen.search_active and screen.search_result_index == 60 and tg.messages[id] == original)
+    screen:keypressed("escape")
+    view.draw()
+    view.focus(70)
+    screen:start_search(false)
+    screen:activate_context_item({}, {action = "message_search_filter", filter = 4})
+    assert(view.requests[#view.requests].object.filter["@type"] == "searchMessagesFilterDocument")
+    screen:activate_context_item({}, {action = "message_search_date"})
+    screen:message_search_keypressed("return")
+    target = tg.search_result_target
+    assert(view.requests[#view.requests].object["@type"] == "getChatMessageByDate")
+    local dated = {["@type"] = "message", ["@extra"] = target.token, chat_id = id, id = id_step}
+    tg:handle(dated)
+    screen:update_message_search()
+    assert(tg.search_result_target.id == id_step)
+    screen:close_message_search()
+
+    tg:close_chat()
+    screen:start_search(false)
+    screen:set_search_query("match", true)
+    screen:change_search_scope(1)
+    assert(screen.search_scope == "public")
+    screen:change_search_scope(1)
+    local global = tg.message_search
+    assert(screen.search_scope == "messages" and view.requests[#view.requests].object["@type"] == "searchMessages")
+    tg:handle({["@type"] = "foundMessages", ["@extra"] = global.token, next_offset = "next",
+        messages = {view.history[70]}})
+    assert(tg:load_message_search_page(global) and view.requests[#view.requests].object.offset == "next")
+    screen:close_message_search()
+
+    local group = fixture("Forum search", "chatTypeSupergroup", 2, 0, nil, nil, 5)
+    local forum_tg, forum_ui, forum_id = group.tg, group.screen, group.chat_id
+    local first = {info = {forum_topic_id = 10, name = "First"}}
+    forum_tg.forum = {chat_id = forum_id, active = first, by_id = {[10] = first}}
+    forum_ui:start_search(false)
+    forum_ui:set_search_query("match", true)
+    forum_ui:submit_search()
+    assert(group.requests[#group.requests].object.topic_id.forum_topic_id == 10)
+    forum_ui:message_search_keypressed("right")
+    assert(not group.requests[#group.requests].object.topic_id)
+    group.history[1].topic_id = {["@type"] = "messageTopicForum", forum_topic_id = 20}
+    forum_tg:handle({["@type"] = "foundChatMessages", ["@extra"] = forum_tg.message_search.token,
+        messages = {group.history[1]}})
+    forum_ui:message_search_open_selected()
+    target = forum_tg.search_result_target
+    assert(target.topic_id == 20 and group.requests[#group.requests].object["@type"] == "getForumTopicHistory")
+    forum_tg:handle({["@type"] = "messages", ["@extra"] = target.token, messages = {group.history[1]}})
+    forum_ui:update_message_search()
+    assert(forum_ui.search_active)
+    forum_tg:handle({["@type"] = "forumTopic", ["@extra"] = target.token .. ":topic",
+        info = {forum_topic_id = 20, name = "Second"}})
+    forum_ui:update_message_search()
+    assert(forum_tg.forum.active.info.forum_topic_id == 20)
+    forum_ui:restore_message_search()
+    assert(forum_tg.forum.active == first and forum_ui.search_active)
+end
+print("Search paged through 70 matches, retried errors, used date and media filters and restored chat and forum context")
+
 local dialog = fixture("Private chat", "chatTypePrivate", 8, 11, 9)
 dialog.answer(8, -15, 1, 20)
 dialog.draw()

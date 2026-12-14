@@ -137,6 +137,10 @@ return function(messenger_screen, layout)
 
     function messenger_screen:forum_picker_keypressed(key)
         local forum = self.tg.forum
+        if key == "x" or key == "tab" then
+            self:start_search(true)
+            return
+        end
         if key == "escape" then
             self.tg:close_chat()
             return
@@ -240,7 +244,9 @@ return function(messenger_screen, layout)
     end
 
     function messenger_screen:keyboard_preview()
-        if self.edit_mode then
+        if self.moderation_search then
+            return self.moderation_search.query or "", "Search by member name…"
+        elseif self.edit_mode then
             return self.edit_input or "", "Edit message…"
         elseif self.search_active then
             return self.search_query or "", "Search messages…"
@@ -254,7 +260,9 @@ return function(messenger_screen, layout)
         local text = self:keyboard_preview()
         local updated, first, removed, inserted = self.keyboard:apply_edit(text, action)
         if text == updated then return end
-        if self.edit_mode then
+        if self.moderation_search then
+            self.moderation_search.query = updated
+        elseif self.edit_mode then
             self.edit_input = updated
         elseif self.search_active then
             self:set_search_query(updated, false)
@@ -268,7 +276,7 @@ return function(messenger_screen, layout)
                 shift_emoji_entities(entities, start, stop, delta)
             end
         end
-        if inserted ~= "" and not self.search_active and self.tg.current_chat_id then
+        if inserted ~= "" and not self.search_active and not self.moderation_search and self.tg.current_chat_id then
             self.tg:send_typing(self.tg.current_chat_id)
         end
     end
@@ -285,7 +293,14 @@ return function(messenger_screen, layout)
         if self.keyboard.language_menu then return end
         local candidate = self.keyboard and self.keyboard:commit_pinyin()
         if candidate then self:keyboard_text(candidate); return end
-        if self.edit_mode then
+        if self.moderation_search then
+            local search = self.moderation_search
+            local query = search.query:match("^%s*(.-)%s*$")
+            if query == "" then return end
+            self.moderation_search, self.keyboard.visible = nil, false
+            self:activate_moderation_item(search.parent, {action = "moderation_members", label = "Search members",
+                chat_id = search.chat_id, banned = search.banned, query = query})
+        elseif self.edit_mode then
             local chat_id = self.tg.current_chat_id
             local msg_id = self.edit_message and self.edit_message.id
             if chat_id and msg_id and self.tg:edit_message_text(chat_id, msg_id, self.edit_input) then
@@ -781,8 +796,6 @@ return function(messenger_screen, layout)
         if result then
             if result.kind == "enter" then
                 self:keyboard_enter()
-            elseif result.kind == "files" then
-                self:open_file_browser()
             else
                 self:edit_keyboard_draft(result)
             end
@@ -1042,6 +1055,11 @@ return function(messenger_screen, layout)
     function messenger_screen:start_search(show_keyboard)
         if self.keyboard then self.keyboard:reset_caret() end
         self.search_active = true
+        self.search_scope = self.tg.current_chat_id and "chat" or "local"
+        self.search_filter, self.search_sender, self.search_all_topics = 1, nil, nil
+        local focused = self:focused_message()
+        local sender = self.search_scope == "chat" and focused and focused.sender_id
+        self.search_origin_sender = sender and sender["@type"] == "messageSenderUser" and sender.user_id or nil
         self:set_search_query(self.search_query, false)
         if self.keyboard then self.keyboard.visible = show_keyboard end
     end
@@ -1121,11 +1139,125 @@ return function(messenger_screen, layout)
         end
     end
 
+    local MODERATION_LABELS = {
+        remove = "Remove from group", ban = "Ban member", unban = "Unban member",
+        mute_hour = "Mute for 1 hour", lift = "Lift restrictions",
+    }
+
+    function messenger_screen:add_member_moderation_option(items, message)
+        local sender = message and message.sender_id
+        local chat = message and self.tg:history_chat(message.chat_id)
+        if sender and sender["@type"] == "messageSenderUser" and self.tg.me and sender.user_id ~= self.tg.me.id
+            and self.tg:can_moderate_chat(chat) then
+            items[#items + 1] = {label = "Moderate sender", action = "moderation_member",
+                chat_id = chat.id, user_id = sender.user_id}
+        end
+    end
+
+    function messenger_screen:open_moderation_menu(parent, title, items)
+        items[#items + 1] = {label = "Back", action = "context_back"}
+        local menu = {title = title, items = items, reader = parent.reader, comment_thread = parent.comment_thread,
+            x = parent.x, y = parent.y, parent = parent, index = 1}
+        self.context_menu, self.menu_anim = menu, 0
+        return menu
+    end
+
+    function messenger_screen:load_moderation_menu(parent, title, request, rows)
+        local menu = self:open_moderation_menu(parent, title, {{label = "Loading…", disabled = true}})
+        local function display(response)
+            if self.context_menu ~= menu then return end
+            local items = rows(response)
+            items[#items + 1] = {label = "Back", action = "context_back"}
+            menu.items, menu.index, menu.scroll = items, 1, nil
+        end
+        if not self.tg:request_moderation(request, display) then display({["@type"] = "error"}) end
+    end
+
+    function messenger_screen:activate_moderation_item(cm, item)
+        local chat = self.tg:history_chat(item.chat_id)
+        if not self.tg:can_moderate_chat(chat) then return end
+        if item.action == "moderation_directory" then
+            local items = {{label = "Members", action = "moderation_members", chat_id = chat.id}}
+            if chat.type["@type"] == "chatTypeSupergroup" then
+                items[2] = {label = "Banned members", action = "moderation_members", chat_id = chat.id, banned = true}
+            end
+            items[#items + 1] = {label = "Search members…", action = "moderation_find", chat_id = chat.id}
+            if chat.type["@type"] == "chatTypeSupergroup" then
+                items[#items + 1] = {label = "Search banned members…", action = "moderation_find", chat_id = chat.id, banned = true}
+            end
+            self:open_moderation_menu(cm, "Moderation", items)
+        elseif item.action == "moderation_find" then
+            self.keyboard:reset_caret()
+            self.keyboard.visible = true
+            self.moderation_search = {query = "", parent = cm, chat_id = chat.id, banned = item.banned}
+        elseif item.action == "moderation_members" then
+            self:load_moderation_menu(cm, item.label, {["@type"] = "searchChatMembers",
+                chat_id = chat.id, query = item.query or "", limit = 40,
+                filter = {["@type"] = item.banned and "chatMembersFilterBanned" or "chatMembersFilterMembers"}}, function(response)
+                if response["@type"] ~= "chatMembers" then return {{label = "Could not load members", disabled = true}} end
+                local items = {}
+                for _, member in ipairs(response.members or {}) do
+                    if #self.tg:moderation_actions(chat, member) > 0 then
+                        local id = member.member_id.user_id
+                        items[#items + 1] = {label = self.tg:user_name(id), action = "moderation_member",
+                            chat_id = chat.id, user_id = id}
+                    end
+                end
+                if #items == 0 then items[1] = {label = "No eligible members", disabled = true} end
+                if (response.total_count or 0) > #(response.members or {}) then
+                    items[#items + 1] = {label = "First 40 results", disabled = true}
+                end
+                return items
+            end)
+        elseif item.action == "moderation_member" then
+            local name = self.tg:user_name(item.user_id)
+            self:load_moderation_menu(cm, name, {["@type"] = "getChatMember", chat_id = chat.id,
+                member_id = {["@type"] = "messageSenderUser", user_id = item.user_id}}, function(member)
+                if member["@type"] ~= "chatMember" or not member.member_id or member.member_id.user_id ~= item.user_id then
+                    return {{label = "Could not load member", disabled = true}}
+                end
+                local items = {}
+                for _, action in ipairs(self.tg:moderation_actions(chat, member)) do
+                    items[#items + 1] = {label = MODERATION_LABELS[action] .. "…", action = "moderation_confirm",
+                        chat_id = chat.id, member = member, operation = action}
+                end
+                if #items == 0 then items[1] = {label = "No available moderation actions", disabled = true} end
+                return items
+            end)
+        elseif item.action == "moderation_confirm" then
+            local name = self.tg:user_name(item.member.member_id.user_id)
+            local menu = self:open_moderation_menu(cm, MODERATION_LABELS[item.operation] .. "?", {
+                {label = name .. " · " .. (chat.title or "Chat"), disabled = true},
+                {label = "Confirm " .. MODERATION_LABELS[item.operation]:lower(), action = "moderation_apply",
+                    chat_id = chat.id, member = item.member, operation = item.operation},
+            })
+            menu.index = #menu.items
+        elseif item.action == "moderation_apply" then
+            self.tg:apply_moderation(chat.id, item.member, item.operation)
+        end
+    end
+
     function messenger_screen:activate_context_item(cm, item)
         if not item then return end
+        if item.action == "message_search_date" then
+            self.search_date = os.date("*t")
+            self.search_date.field = 3
+            return
+        end
+        if item.action == "message_search_filter" or item.action == "message_search_sender" then
+            if item.filter then self.search_filter = item.filter
+            elseif self.search_sender == item.sender then self.search_sender = nil
+            else self.search_sender = item.sender end
+            self:set_search_query(self.search_query, true)
+            self:submit_search()
+            return
+        end
         if item.action == "context_back" then
             self.context_menu = cm.parent
             return
+        end
+        if item.action:match("^moderation_") then
+            return self:activate_moderation_item(cm, item)
         end
         if item.action == "conversation_options" then
             if item.chat.id ~= self.tg.current_chat_id then return end
@@ -1174,6 +1306,8 @@ return function(messenger_screen, layout)
                 self.wants_profile_user_id = nil
             elseif item.action == "toggle_chat_pin" then
                 self.tg:toggle_chat_pin(cm.chat, item.list)
+            elseif item.action == "mark_chat_read" then
+                self.tg:mark_chat_read(cm.chat.id, item.topic)
             elseif item.action == "mute_chat" then
                 self.tg:set_chat_muted(cm.chat.id, true)
             elseif item.action == "unmute_chat" then
@@ -1398,6 +1532,22 @@ return function(messenger_screen, layout)
     end
 
     function messenger_screen:keypressed(key)
+        if self.moderation_search then
+            if (key == "escape" or key == "b") and not self.keyboard.language_menu then
+                self.context_menu = self.moderation_search.parent
+                self.moderation_search, self.keyboard.visible = nil, false
+            elseif key ~= "f1" then
+                self:handle_virtual_keyboard(key)
+            end
+            return
+        end
+        if self:is_message_search_view() then self:message_search_keypressed(key); return end
+        if self.search_context and (key == "escape" or key == "b")
+            and not (self.context_menu or self.keyboard.visible or self.fullscreen_media or self.text_preview
+                or self.sponsor_prompt or self.tg.comments_thread or self.tg.sticker_set_viewer) then
+            self:restore_message_search()
+            return
+        end
         if self.tg.forum and not self.tg.forum.active then self:forum_picker_keypressed(key); return end
         local thread = self.tg.comments_thread
         local reader = thread and thread.preview or not thread and self.text_preview
@@ -1808,7 +1958,9 @@ return function(messenger_screen, layout)
             local list = self:get_visible_chat_list()
             local selected = list[self.model.selected]
             local peer = selected and selected.sponsored_peer
-            if key == "x" and peer then
+            if key == "l1" or key == "r1" or key == "left" or key == "right" then
+                self:change_search_scope((key == "left" or key == "l1") and -1 or 1)
+            elseif key == "x" and peer then
                 if self.tg:report_search_sponsor(peer, "") then
                     self.sponsor_prompt = {peer = peer, report = true}
                 end
@@ -2006,6 +2158,10 @@ return function(messenger_screen, layout)
     end
 
     function messenger_screen:wheelmoved(x, y)
+        if self:is_message_search_view() and not self.keyboard.visible then
+            if y ~= 0 then self:message_search_keypressed(y > 0 and "up" or "down") end
+            return
+        end
         if self.tg.forum and not self.tg.forum.active then
             if y ~= 0 then self:forum_picker_keypressed(y < 0 and "down" or "up") end
             return
@@ -2123,6 +2279,20 @@ return function(messenger_screen, layout)
     end
 
     function messenger_screen:mousepressed(x, y, button)
+        if self:is_message_search_view() then
+            if self.context_menu then self:context_mousepressed(x, y, button)
+            elseif button == 2 then self:message_search_keypressed("escape")
+            elseif button == 1 and not self.keyboard.visible then
+                for _, hit in ipairs(self.search_result_hits or {}) do
+                    if y >= hit.y and y < hit.y + hit.h then
+                        self.search_result_index = hit.index
+                        self:message_search_open_selected()
+                        break
+                    end
+                end
+            end
+            return
+        end
         local forum = self.tg.forum
         if forum and not forum.active then
             if button == 2 then self:forum_picker_keypressed("escape"); return end
@@ -2305,7 +2475,7 @@ return function(messenger_screen, layout)
 
         for _, tag_hit in ipairs(self.hashtag_hits or {}) do
             if x >= tag_hit.x and x <= tag_hit.x + tag_hit.w and y >= tag_hit.y and y <= tag_hit.y + tag_hit.h then
-                self.search_active = true
+                self:start_search(false)
                 self:set_search_query(tag_hit.tag, true)
                 self:submit_search()
                 return

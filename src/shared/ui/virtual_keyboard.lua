@@ -102,7 +102,7 @@ local CONTROLS = {
     {action = "lang", width = 32},
     {action = "emoji", width = 37},
     {label = "Space", action = "space", width = 210},
-    {label = "Files", action = "files", width = 43},
+    {label = "Files", action = "files", width = 43, disabled = true},
     {label = "Enter", action = "enter", width = 92},
 }
 
@@ -272,8 +272,8 @@ function keyboard:flash_key(row, col)
 end
 
 function keyboard:activate()
-    self:flash_key(self.row, self.col)
     if self.row > 0 and self.row <= #self.layout then
+        self:flash_key(self.row, self.col)
         local key = self.layout[self.row][self.col]
         if not key or key == "" then return nil end
         if self.mode == "text" and self.lang == "zh" then
@@ -293,7 +293,8 @@ function keyboard:activate()
     end
 
     local control = (self.row == 0 and EDIT_CONTROLS or self.controls)[self.col]
-    if not control then return nil end
+    if not control or control.disabled then return nil end
+    self:flash_key(self.row, self.col)
     if control.action == "shift" then
         self.shift = not self.shift
         return {kind = "nav"}
@@ -320,8 +321,6 @@ function keyboard:activate()
     elseif control.action == "hide" then
         self.visible = false
         return {kind = "hide"}
-    elseif control.action == "files" then
-        return {kind = "files"}
     end
     return nil
 end
@@ -471,7 +470,7 @@ function keyboard:draw_control_row(controls, row, x, y, available, height, small
         local pressed = inset > 0 and press.row == row and press.col == col and inset or 0
         local active = (action == "shift" and self.shift) or (action == "caps" and self.caps)
             or (action == "emoji" and self.mode == "emoji")
-        local disabled = action == "lang" and not can_switch
+        local disabled = control.disabled or (action == "lang" and not can_switch)
         local bg = disabled and colors.panel_alt or (selected and colors.accent_dark or (active and colors.accent or colors.bg))
         local outline = selected and not disabled and colors.accent or colors.muted
         local enter = action == "enter"
@@ -483,7 +482,8 @@ function keyboard:draw_control_row(controls, row, x, y, available, height, small
         ui.outline(key_x + pressed, y + pressed, width - 2 * pressed, height - pressed, outline, 4)
         if pressed > 0 then ui.focus_corners(key_x, y, width, height, colors.accent, pressed * 2) end
         local cx, cy = key_x + width / 2, y + height / 2 + math.floor(pressed / 2)
-        local ink = (enter or (active and not selected)) and ui.contrasting_text(bg) or colors.text
+        local ink = disabled and colors.muted
+            or ((enter or (active and not selected)) and ui.contrasting_text(bg) or colors.text)
         if action == "lang" then
             draw_globe(cx, cy, disabled and colors.muted or colors.text, disabled and 0.42 or 1)
         elseif action == "emoji" then

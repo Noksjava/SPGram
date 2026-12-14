@@ -51,6 +51,7 @@ end
 local messenger_screen = {}
 require("src.features.chat.ui.chat_comments")(messenger_screen)
 require("src.features.chat.ui.chat_screen_media")(messenger_screen)
+require("src.features.chat.ui.chat_screen_search")(messenger_screen)
 require("src.features.chat.ui.chat_screen_input")(messenger_screen, {
     HEADER_HEIGHT = HEADER_HEIGHT,
     CHAT_HEADER_HEIGHT = CHAT_HEADER_HEIGHT,
@@ -144,6 +145,7 @@ end
 
 function messenger_screen:select_chat(chat_id, history_loaded)
     if self.tg.current_chat_id == chat_id then return end
+    self.search_context = nil
     self:save_chat_draft(self.tg.current_chat_id)
     self.tg:open_chat(chat_id, history_loaded)
     local draft
@@ -168,9 +170,6 @@ function messenger_screen:select_chat(chat_id, history_loaded)
     self.read_jump_landing, self.read_jump_pressed_at, self.send_flash_at = nil, nil, nil
     self.nav_messages = {}
     self.nav_pos = {}
-    if self.search_active and self.search_query ~= "" then
-        self.tg:search_chat_messages(chat_id, self.search_query)
-    end
 end
 
 function messenger_screen:composer_draft()
@@ -345,19 +344,34 @@ function messenger_screen:set_search_query(query, immediate)
         self.search_changed_at = self.search_changed_at - 1
     end
     self.search_submitted_query = nil
+    self.search_result_index, self.search_result_offset = 1, 0
+    self.search_open_target, self.search_open_error = nil, nil
+    self.tg:clear_message_search()
     self.model.list_offset = 0
     self.model.selected = 1
     self.model.visible_chats = nil
     self.tg:search_chats("")
     self.tg:search_public_chats("")
     if self.search_query == "" then
-        if self.tg.current_chat_id then
-            self.tg:search_chat_messages(self.tg.current_chat_id, "")
+        if not (self:is_message_search_view() and self:has_message_search_filter()) then
+            self.search_submitted_query = ""
         end
-        self.search_submitted_query = ""
     else
         self.tg.search_chat_results = {}
         self.tg.public_search_results = {}
+        if self.search_scope == "local" then
+            local needle, seen = self.search_query:lower(), {}
+            for _, list in ipairs({self.tg.chats or {}, self.tg.archive_chats or {}}) do
+                for _, chat in ipairs(list) do
+                    if not seen[chat.id] and (chat.title or ""):lower():find(needle, 1, true) then
+                        self.tg.search_chat_results[#self.tg.search_chat_results + 1] = chat
+                        seen[chat.id] = true
+                    end
+                    if #self.tg.search_chat_results >= 50 then break end
+                end
+                if #self.tg.search_chat_results >= 50 then break end
+            end
+        end
     end
 end
 
@@ -365,15 +379,21 @@ function messenger_screen:submit_search()
     local query = self.search_query
     if query == self.search_submitted_query then return end
     self.search_submitted_query = query
-    self.tg:search_chats(query)
-    self.tg:search_public_chats(query)
-    if self.tg.current_chat_id then
-        self.tg:search_chat_messages(self.tg.current_chat_id, query)
+    if self:is_message_search_view() then
+        self:submit_message_search(query)
+    elseif self.search_scope == "public" then
+        self.tg:search_public_chats(query)
+    elseif self.search_scope == "local" then
+        self.tg:search_chats(query, self.tg.search_chat_results)
+    else
+        self.tg:search_chats(query)
+        self.tg:search_public_chats(query)
     end
 end
 
 function messenger_screen:update(dt)
     local now = love.timer.getTime()
+    self:update_message_search()
     self:update_delete_effect(now)
     self:update_read_jump(now)
     if self.fullscreen_media then
@@ -427,7 +447,7 @@ function messenger_screen:update(dt)
             self.model.archive_mode = false
         end
     end
-    if self.search_active and self.search_query ~= ""
+    if self.search_active and (self.search_query ~= "" or (self:is_message_search_view() and self:has_message_search_filter()))
         and self.search_query ~= self.search_submitted_query
         and love.timer.getTime() - self.search_changed_at >= 0.25 then
         self:submit_search()
@@ -505,7 +525,7 @@ function messenger_screen:update(dt)
             self.composer_focus = text and 1 or media and 2 or nil
         end
     end
-    if not text and self.keyboard.visible and not self.search_active and not self.edit_mode
+    if not text and self.keyboard.visible and not self.search_active and not self.edit_mode and not self.moderation_search
         and not self.tg.sticker_set_viewer and not self.tg.comments_thread then
         self.keyboard.visible = false
     end
@@ -553,6 +573,7 @@ function messenger_screen:draw()
     local colors = ui.colors
     local w = ui.width()
     local h = ui.height()
+    if self:is_message_search_view() then self:draw_message_search(w, h); return end
     if self.fullscreen_media then
         self:draw_fullscreen_media(w, h)
         return
@@ -600,7 +621,8 @@ function messenger_screen:draw()
     if settings_selected then ui.focus_corners(logo_x - 1, logo_y - 1, logo_size + 2, logo_size + 2, colors.accent) end
     self.header_hits = {{action = "settings", x = logo_x - 4, w = logo_size + 8}}
     local status_x, status_right = self:draw_pixel_hud(w)
-    local title = self.search_active and "Search" or self:current_list_entry().title
+    local title = self.search_active and (self.search_scope == "public" and "Public chats" or "My chats")
+        or self:current_list_entry().title
     ui.text(ui.fit(title, f.subtitle, status_x - 78), 66, (HEADER_HEIGHT - 2 - f.subtitle:getHeight()) / 2,
         f.subtitle, colors.text)
     if self.search_active then
@@ -683,17 +705,18 @@ function messenger_screen:draw()
     end
 
     local hint
-    local back_target = forum and "   {back} — Topics" or "   {back} — Chats"
+    local back_target = self.search_context and "   {back} — Search results"
+        or forum and "   {back} — Topics" or "   {back} — Chats"
     if forum and not forum.active then
         local action = (forum.slow or forum.error) and "Retry" or "Refresh"
-        hint = "↑↓ — Topics   {confirm} — Open   {options} — " .. action .. "   {back} — Chats"
+        hint = "↑↓ — Topics   {confirm} — Open   {search} — Search   {options} — " .. action .. "   {back} — Chats"
     elseif self.header_focus and not self.search_active and not self.forward_mode then
         local action = self.header_focus == "settings" and "Settings" or "My profile"
         hint = "←/→ — Switch   {confirm} — " .. action .. "   ↓ — Return"
     elseif self.forward_mode then
         hint = "{confirm} — Choose destination   {back} — Cancel"
     elseif self.search_active then
-        hint = "{keyboard} — Search   {confirm} — Open   {back} — Close search"
+        hint = "←→ — Search scope   {keyboard} — Search   {confirm} — Open   {back} — Close search"
     elseif chat and next(self.selected_messages) then
         local count = 0
         for _ in pairs(self.selected_messages) do count = count + 1 end
@@ -741,7 +764,7 @@ function messenger_screen:draw()
     if self.keyboard and self.keyboard.visible and not self.fullscreen_media
         and not self.tg.sticker_set_viewer then
         local text, placeholder = self:keyboard_preview()
-        local composing = not self.edit_mode and not self.search_active
+        local composing = not self.edit_mode and not self.search_active and not self.moderation_search
         local reply = composing and self.composer_reply and self.tg:sender_name(self.composer_reply)
         local send_age = composing and self.send_flash_at and love.timer.getTime() - self.send_flash_at
         self.keyboard:draw(text, placeholder, reply, send_age)
@@ -2164,6 +2187,7 @@ function messenger_screen:context_menu_items(message, reader)
         items[#items + 1] = {label = sender_chat_id and "Sender chat info" or "Sender profile", action = "open_sender_profile",
             user_id = sender_user_id, chat_id = sender_chat_id}
     end
+    self:add_member_moderation_option(items, message)
     local _, origin_user_id, origin_chat_id, source_chat_id = self.tg:forward_origin(message)
     if origin_chat_id then
         local origin = message.forward_info.origin or {}
@@ -2215,6 +2239,14 @@ function messenger_screen:chat_context_menu_items(chat, in_conversation)
     local _, info = self:conversation_option_labels(chat)
     if in_conversation then
         items[#items + 1] = {label = info, action = "chat_info"}
+    end
+    local forum = self.tg.forum
+    local topic = in_conversation and forum and forum.chat_id == chat.id and forum.active or nil
+    if not chat.sponsored_peer and self.tg:can_mark_chat_read(chat, topic) then
+        items[#items + 1] = {label = "Mark as read", action = "mark_chat_read", topic = topic}
+    end
+    if not chat.sponsored_peer and self.tg:can_moderate_chat(chat) then
+        items[#items + 1] = {label = "Moderation", action = "moderation_directory", chat_id = chat.id}
     end
     items[#items + 1] = {label = pinned and "Unpin chat" or "Pin chat", action = "toggle_chat_pin", list = list}
     items[#items + 1] = {label = muted and "Unmute" or "Mute", action = muted and "unmute_chat" or "mute_chat"}
@@ -2475,9 +2507,10 @@ function messenger_screen:draw_chat_list(left_width, h, background)
             local label = search_error
                 and ("Search failed: " .. search_error)
                 or "No chats found"
-            if self.tg.chat_search_query ~= self.search_query
-                or self.tg.public_search_query ~= self.search_query
-                or self.tg.public_search_pending or self.tg.public_search_user_pending then
+            local public = self.search_scope == "public"
+            if (not public and self.tg.chat_search_query ~= self.search_query)
+                or (public and (self.tg.public_search_query ~= self.search_query
+                    or self.tg.public_search_pending or self.tg.public_search_user_pending)) then
                 label = "Searching chats, channels and people…"
             end
             ui.printf(label, 16, HEADER_HEIGHT + 40, left_width - 32, "left", f.small,
@@ -2928,9 +2961,7 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
     if #messages == 0 then messages = empty_history end
     if #messages == 0 then
         local empty_label = self.search_active and self.search_query ~= "" and "No matching messages" or "No messages"
-        if self.search_active and self.tg.dialog_search_error then
-            empty_label = "Search failed: " .. self.tg.dialog_search_error
-        elseif search_loading then
+        if search_loading then
             empty_label = "Searching messages…"
         elseif history_state and history_state.error then
             empty_label = history_state.error
@@ -3210,7 +3241,7 @@ function messenger_screen:draw_conversation(chat, left_width, right_width, h, ba
             y = message_bottom - layout.offsets[row], h = heights[row]}
     end
     love.graphics.setScissor()
-    if #viewed > 0 then
+    if #viewed > 0 and not self.search_context then
         self.tg:mark_chat_viewed(chat.id, viewed)
         if history_state then
             local position = self.nav_pos[self.message_cursor_id]
